@@ -703,9 +703,12 @@ window.SP = (() => {
     }
   };
 
-  PR.quotaVat = (g, x, y, shape, fill, color, t) => {
-    const rows = shape === 'small' ? [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2] :
-      [3, 3, 4, 6, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 7, 6, 5];
+  PR.quotaVat = (g, x, y, shape, fill, color, t, provider) => {
+    const codex = provider === 'codex', width = { vat: 6, half: 3, small: 2 }[shape] ?? 8;
+    const glass = codex ? '#8eaec4' : '#b09b88';
+    const rows = shape === 'small' ? [1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1] :
+      [width - 3, width - 3, width - 2, width - 1, width, width, width, width, width, width, width,
+        width, width, width, width, width, width, width, width, width - 1, width - 1, width - 2];
     const cx = x + 8, bottom = y + 24, top = bottom - rows.length + 1, neckY = top - 3;
     const fills = Array.isArray(fill) ? fill : [{ value: fill, color }], interior = rows.length - 2;
     const fillRows = value => value > 0 ? Math.max(1, Math.round(interior * value / 100)) : 0;
@@ -729,20 +732,21 @@ window.SP = (() => {
       if (total > 2) px(g, cx + 3, bottom - 3, '#e6f6ff');
       return;
     }
-    rows.forEach((half, iy) => {
+    rows.forEach((curve, iy) => {
       const yy = top + iy, edge = iy === 0 || iy === rows.length - 1;
-      half = Math.min(half, { vat: 6, half: 3 }[shape] ?? half);
-      rc(g, cx - half, yy, half * 2 + 1, 1, edge ? '#30364a' : '#778096');
+      const half = codex ? width : Math.max(1, curve);
+      rc(g, cx - half, yy, half * 2 + 1, 1, edge ? '#30364a' : glass);
       if (!edge) {
         const fromBottom = bottom - yy;
         const liquid = ranges.find(([start, end]) => fromBottom > fillRows(start) && fromBottom <= fillRows(end));
         if (liquid) rc(g, cx - half + 1, yy, half * 2 - 1, 1, liquid[2]);
       }
     });
-    const neck = { half: 2, small: 1 }[shape] ?? 4;
-    rc(g, cx - neck, neckY, neck * 2 + 1, 2, '#4c5164');
-    rc(g, cx - neck + 1, neckY + 2, neck * 2 - 1, 1, '#9aa3b8');
-    if (total > 2) px(g, cx - 2 + ((t * 2 + x) % 3 | 0), bottom - Math.max(1, Math.round((rows.length - 3) * total / 100)), '#f0ecff');
+    const neck = codex ? width : { half: 1, small: 1 }[shape] ?? 3;
+    rc(g, cx - neck, neckY, neck * 2 + 1, 2, codex ? '#657e99' : '#9b663c');
+    rc(g, cx - neck + 1, neckY + 2, neck * 2 - 1, 1, codex ? '#c1d6e5' : '#e5b572');
+    const glintX = width > 3 ? cx - 2 + ((t * 2 + x) % 3 | 0) : cx;
+    if (total > 2) px(g, glintX, bottom - Math.max(1, Math.round((rows.length - 3) * total / 100)), '#f0ecff');
   };
 
   const SIGIL_RUNES = ['010111010', '101010101', '010101010', '111010111', '100111001', '001111100'];

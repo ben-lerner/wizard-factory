@@ -115,7 +115,7 @@
   };
   const SUBMIT_ACTS = { commit: 'git', push: 'git', pr: 'git', graphite: 'graphite', jujutsu: 'jujutsu' };
   const RUN_ACTS = new Set(['wait', 'test', 'build', 'serve', 'lint']);
-  const shellTool = a => /^(bash|exec_command|exec|shell|local_shell|container\.exec)$/i.test((a && a.tool) || '');
+  const shellTool = a => /^(bash|exec_command|exec|shell|local_shell|container\.exec|run_command)$/i.test((a && a.tool) || '');
   function submitKind(a) {
     if (shellTool(a)) return SUBMIT_ACTS[a.act] || null;
     const tool = ((a && a.tool) || '').toLowerCase(), detail = ((a && a.detail) || '').toLowerCase(), t = tool + ' ' + detail;
@@ -128,7 +128,7 @@
   }
   function testingMcp(a) {
     const t = ((a && a.tool) || '').toLowerCase();
-    return t.startsWith('mcp__') || /^web|fetch|page|click|snapshot|script|console|chrome|browser|devtools|playwright/.test(t);
+    return t.startsWith('mcp__') || /^web|^search_web$|fetch|page|click|snapshot|script|console|chrome|browser|devtools|playwright/.test(t);
   }
   function testingActivity(a) {
     const t = ((a && a.tool) || '').toLowerCase();
@@ -150,11 +150,11 @@
     if (cafeWait(a)) return 'cafe';
     if (submitKind(a)) return 'submit';
     if (testingMcp(a)) return 'crystal';
-    if (/bash|^kill|exec|shell|stdin/.test(t)) return 'cauldron';
-    if (/^(read|grep|glob|ls$|lsp|toolsearch|notebookread)/.test(t)) return 'shelf';
+    if (/bash|^kill|exec|shell|stdin|run_command/.test(t)) return 'cauldron';
+    if (/^(read|grep|glob|ls$|lsp|toolsearch|notebookread|list_resources)/.test(t)) return 'shelf';
     if (/^(edit|write|notebookedit|apply)/.test(t)) return 'desk';
-    if (/task|agent|workflow|skill/.test(t)) return 'circle';
-    if (/todo|plan|sharepoint|onboarding/.test(t)) return 'desk';
+    if (/task|agent|workflow|skill|subagent|swarm/.test(t)) return 'circle';
+    if (/todo|plan|sharepoint|onboarding|update_steps|schedule/.test(t)) return 'desk';
     return 'bench';
   }
   const TOOL_EMOTE = { grep: 'search', glob: 'search', toolsearch: 'search' };
@@ -210,7 +210,7 @@
     if (a.status === 'working' && waitingOnQuestion(a)) return 'ask';
     if (a.status === 'thinking') return 'think';
     if (a.status === 'responding' || /edit|write|apply/.test((a.tool || '').toLowerCase())) return 'weave';
-    return /bash|exec|shell|stdin|monitor|wait/.test((a.tool || '').toLowerCase()) ? 'run' : 'read';
+    return /bash|exec|shell|stdin|monitor|wait|run_command/.test((a.tool || '').toLowerCase()) ? 'run' : 'read';
   }
   function updateWorkSigil(w, a) {
     const event = [...(a.history || [])].reverse().find(h => h.kind === 'tool_use' || h.kind === 'tool_result');
@@ -956,8 +956,8 @@
   const FIRE = ['#fff0a0', '#ffd84a', '#f08a2a', '#f05a3a'];
   const AURAS = { swords: ['#f4f0e0', '#ffe89a'], terror: ['#4a2a6a', '#1c1430', '#9a5fd0'], growth: ['#8cf08a', '#5cb85a'] };
   const HUE_COLORS = [[20, 'R'], [70, 'W'], [170, 'G'], [260, 'U'], [330, 'B'], [361, 'R']];
-  const TOOL_COLORS = [[/bash|exec|shell|stdin|kill/, 'R'], [/read|grep|glob|search|fetch|lsp/, 'U'],
-    [/edit|write|patch|notebook/, 'G'], [/task|agent|workflow|skill/, 'W']];
+  const TOOL_COLORS = [[/bash|exec|shell|stdin|kill|run_command/, 'R'], [/read|grep|glob|search|fetch|lsp/, 'U'],
+    [/edit|write|patch|notebook/, 'G'], [/task|agent|workflow|skill|subagent|swarm|send_message/, 'W']];
   // Pale or grey robes are white; otherwise the hue decides, with yellows white and purples black.
   function robeColor(robe) {
     const [r, g, b] = [1, 3, 5].map(i => parseInt(robe.slice(i, i + 2), 16) / 255), max = Math.max(r, g, b), d = max - Math.min(r, g, b);
@@ -1674,7 +1674,7 @@
       const cq = quotas[i], fable = model(cq) === 'Claude' ? partner(cq, 'Fable') : -1;
       if (model(cq) === 'Fable' && partner(cq, 'Claude') >= 0) continue;
       if (fable < 0) {
-        probes.push({ q: cq, ids: [cq.id], color: colors[i] });
+        probes.push({ q: cq, ids: [cq.id], color: colors[i], ...(cq.parts?.length ? { parts: cq.parts } : {}) });
         continue;
       }
       const fq = quotas[fable], origins = [...new Set([...(cq.origins || []), ...(fq.origins || [])])];
@@ -2216,8 +2216,8 @@
     BOTTLES.clear();
     const probes = usageProbes(), parts = v => [v.q, ...(v.parts || [])];
     for (const a of lastData.agents || []) {
-      const provider = a.engine === 'codex' ? 'codex' : 'claude';
-      const exact = a.login && probes.find(v => parts(v).some(q => q.loginId === a.login));
+      const provider = a.engine || 'claude';
+      const exact = a.login && probes.find(v => parts(v).some(q => q.loginId === a.login && (q.provider || v.q.provider) === provider));
       const near = probes.filter(v => parts(v).some(q => q.provider === provider && (q.origins || []).includes(a.origin)));
       const v = exact || (near.length === 1 ? near[0] : null);
       if (v) BOTTLES.set(a.id, v.q.id);
@@ -2260,6 +2260,7 @@
       if (seed % 3 === 1) { gg.fillRect(x, y + 1, 2, 1); gg.fillRect(x, y + h - 2, 2, 1); }
       if ((book.prs || []).length) { gg.fillStyle = '#ffd84a'; gg.fillRect(x, y, 2, 1); }
       if (book.engine === 'codex') { gg.fillStyle = '#f0a83c'; gg.fillRect(x, y + h - 2, 1, 1); }
+      else if (book.engine === 'antigravity') { gg.fillStyle = '#6ae4d8'; gg.fillRect(x, y + h - 2, 1, 1); }
     }
   }
   async function fetchAnnals() {
@@ -2722,7 +2723,7 @@
       return `<div class="tt-age tt-credit">RESET ${i + 1}: ${esc(label)}</div>`;
     }).join('');
     const status = v.parts ? v.parts.map(part => `<div class="tt-status">${esc(part.model || part.name)}: ${part.left != null ? Math.round(part.left) + '% REMAINING' : 'QUOTA UNAVAILABLE'}</div>
-      <div class="tt-age">${esc(part.model || part.name)}: ${part.resets_at ? 'RESETS IN ' + esc(detailedResetIn(part)) : 'RESET TIME UNAVAILABLE'}</div>`).join('') :
+      <div class="tt-age">${esc(part.model || part.name)}: ${part.resets_at ? 'RESETS IN ' + esc(detailedResetIn(part)) : part.left === 100 ? 'WINDOW NOT STARTED' : 'RESET TIME UNAVAILABLE'}</div>`).join('') :
       `<div class="tt-status">${q.left != null ? Math.round(q.left) + '% REMAINING' : 'QUOTA UNAVAILABLE'}</div>`;
     placeTip(`<div class="tt-name">${esc(q.name)} <span>${esc((q.provider || 'codex').toUpperCase())}</span></div>
       ${q.origins.length ? `<div class="tt-meta">${esc(q.origins.join(' + ').toUpperCase())}</div>` : ''}
@@ -2752,11 +2753,13 @@
       ${ball.metric === 'cpu' && strays.length ? `<div class="tt-quest">${strays.length} STRAY PROCESS${strays.length === 1 ? '' : 'ES'} OUTLIVED ${strays.length === 1 ? 'ITS' : 'THEIR'} AGENT:
         ${strays.slice(0, 3).map(o => `<br>${esc(o.pid)} ${esc(o.cmd)}${o.project ? ' (' + esc(o.project) + ')' : ''}`).join('')}</div>` : ''}`, left, top);
   }
+  const engineMeta = e => e === 'codex' ? 'CODEX · ' : e === 'antigravity' ? 'ANTIGRAVITY · ' : '';
+  const engineChip = e => e === 'codex' ? '<span class="chip cdx">codex</span>' : e === 'antigravity' ? '<span class="chip agy">agy</span>' : '';
   const nameOf = id => id === 'tower' ? 'THE TOWER' : (wizards.get(id) || { sp: { name: 'A DISTANT AGENT' } }).sp.name;
   function bookHTML(b) {
     const now = Date.now() / 1000 - serverSkew;
     return `<div class="tt-name">${esc(b.title || b.quest || 'UNNAMED QUEST')}</div>
-      <div class="tt-meta">${b.engine === 'codex' ? 'CODEX · ' : ''}${b.host ? esc(b.host) + ' · ' : ''}${esc(b.project || '?')}${b.branch ? ' · ' + esc(b.branch) : ''}</div>
+      <div class="tt-meta">${engineMeta(b.engine)}${b.host ? esc(b.host) + ' · ' : ''}${esc(b.project || '?')}${b.branch ? ' · ' + esc(b.branch) : ''}</div>
       <div class="tt-age">FINISHED ${AGE(now - (b.ended || now))} AGO · ${esc(b.turns || 0)} TURN${b.turns === 1 ? '' : 'S'}${(b.prs || []).map(pr => ` · PR #${esc(pr.number)}${pr.ci ? ' ' + esc(String(pr.ci.state).toUpperCase()) : ''}`).join('')}</div>
       ${b.final ? `<div class="tt-quest">"${esc(b.final.slice(0, 220))}"</div>` : ''}
       <div class="tt-status">CLICK TO COPY THE RESUME COMMAND</div>`;
@@ -2806,7 +2809,12 @@
     WebFetch: 'SCRYING', WebSearch: 'SCRYING', Task: 'SUMMONING', Agent: 'SUMMONING', Workflow: 'GRAND RITE', Skill: 'INVOKING',
     TodoWrite: 'UPDATING THE QUESTBOOK', LSP: 'DIVINING', ToolSearch: 'RUMMAGING FOR', AskUserQuestion: 'PETITIONING YOU',
     EnterPlanMode: 'PLOTTING', ExitPlanMode: 'PRESENTING A PLAN', KillShell: 'DOUSING A POTION', Monitor: 'WATCHING A POTION',
-    exec_command: 'BREWING', exec: 'CHANNELING', write_stdin: 'STIRRING', apply_patch: 'INSCRIBING', update_plan: 'UPDATING THE QUESTBOOK', web_search: 'SCRYING' };
+    exec_command: 'BREWING', exec: 'CHANNELING', write_stdin: 'STIRRING', apply_patch: 'INSCRIBING', update_plan: 'UPDATING THE QUESTBOOK', web_search: 'SCRYING',
+    run_command: 'BREWING', read_file: 'READING', edit_file: 'INSCRIBING', write_file: 'SCRIBING', search_web: 'SCRYING',
+    ask_question: 'PETITIONING YOU', invoke_subagent: 'SUMMONING', define_subagent: 'DESIGNING AN APPRENTICE',
+    manage_subagents: 'DIRECTING APPRENTICES', send_message: 'SENDING A MISSIVE', update_steps: 'UPDATING THE QUESTBOOK',
+    manage_task: 'TENDING A TASK', schedule: 'SETTING A WARD', swarm: 'DIRECTING THE SWARM', run_workflow: 'GRAND RITE',
+    call_mcp_tool: 'FAR-SCRYING', list_resources: 'SCOURING', read_resource: 'READING' };
   const SUBMIT_STATUS = { git: 'SUBMITTING WITH GIT', graphite: 'SUBMITTING WITH GRAPHITE', jujutsu: 'SUBMITTING WITH JUJUTSU' };
   const drinkName = d => (d.article === '' ? '' : d.article ? d.article + ' ' : /^(AMERICANO|ESPRESSO)/.test(d.name) ? 'AN ' : 'A ') + d.name;
   const playing = w => { const table = tableById(w && w.game); return table && table.game && 'PLAYING ' + gameName(table.game, w); };
@@ -2840,7 +2848,7 @@
       case 'thinking': return 'PONDERING…';
       case 'responding': return 'COMPOSING A MISSIVE…';
       case 'waiting': return cafeStatus(w);
-      case 'attention': return (a.engine === 'codex' ? 'Codex needs your help' : a.msg || 'SEEKS YOUR BLESSING') + ' (!)';
+      case 'attention': return (a.engine === 'codex' ? 'Codex needs your help' : a.engine === 'antigravity' ? 'Antigravity needs your help' : a.msg || 'SEEKS YOUR BLESSING') + ' (!)';
       case 'idle': return playing(w) || 'DOZING BY THE HEARTH…';
       case 'done': return 'QUEST COMPLETE!';
     }
@@ -2877,7 +2885,7 @@
     const honor = earned(a), facts = [contextText(a), a.effort && a.effort.toUpperCase() + ' EFFORT', loadText(a)].filter(Boolean);
     return `<div class="tt-name">${esc(w.sp.name)} <span>${esc(epithetOf(w))}</span></div>
       ${honor ? `<div class="tt-age">EARNED: ${esc(honor.why)}</div>` : ''}
-      <div class="tt-meta">${a.engine === 'codex' ? 'CODEX · ' : ''}${kind}${a.host ? esc(a.host) + ' · ' : ''}${esc(a.project || '?')}${a.branch ? ' · ' + esc(a.branch) : ''}${a.model ? ' · ' + esc(a.model.replace('claude-', '')) : ''}</div>
+      <div class="tt-meta">${engineMeta(a.engine)}${kind}${a.host ? esc(a.host) + ' · ' : ''}${esc(a.project || '?')}${a.branch ? ' · ' + esc(a.branch) : ''}${a.model ? ' · ' + esc(a.model.replace('claude-', '')) : ''}</div>
       <div class="tt-status st-${a.status}">${esc(statusLine(a, w))}</div>
       ${a.title ? `<div class="tt-title">${esc(a.title)}</div>` : ''}
       ${a.quest ? `<div class="tt-quest">"${esc(a.quest.slice(0, 130))}"</div>` : ''}
@@ -2972,7 +2980,7 @@
       <h3>LIBRARY OF FINISHED QUESTS</h3>
       ${books.length ? books.map((b, i) => `<div class="book">
           <div class="b-title">${esc(b.title || b.quest || 'UNNAMED QUEST')}</div>
-          <div class="b-meta">${b.engine === 'codex' ? 'CODEX · ' : ''}${b.host ? esc(b.host) + ' · ' : ''}${esc(b.project || '?')}${b.branch ? ' · ' + esc(b.branch) : ''} · FINISHED ${AGE(now - (b.ended || now))} AGO · ${esc(b.turns || 0)} TURN${b.turns === 1 ? '' : 'S'} ${(b.prs || []).map(prChip).join('')}</div>
+          <div class="b-meta">${engineMeta(b.engine)}${b.host ? esc(b.host) + ' · ' : ''}${esc(b.project || '?')}${b.branch ? ' · ' + esc(b.branch) : ''} · FINISHED ${AGE(now - (b.ended || now))} AGO · ${esc(b.turns || 0)} TURN${b.turns === 1 ? '' : 'S'} ${(b.prs || []).map(prChip).join('')}</div>
           ${b.final ? `<div class="b-final">${esc(b.final)}</div>` : ''}
           <button class="pixbtn b-copy" data-i="${i}" title="${esc(b.resume)}">COPY RESUME COMMAND</button></div>`).join('') :
         '<p class="dim">Sessions are shelved here when they leave the tower.</p>'}`;
@@ -3000,7 +3008,7 @@
           <div class="task" title="${task}">${task}</div>
           <div class="ln">${esc(statusLine(a, w))}</div>
           <div class="nm">${a.kind === 'sub' ? '<span class="sub-arrow">&#8627;</span> ' : ''}${esc(w.sp.name)} <span class="ep">${esc(epithetOf(w))}</span></div>
-          <div class="ch"><span class="chip">${esc(a.project || '?')}</span>${a.host ? `<span class="chip alt">${esc(a.host)}</span>` : ''}${a.engine === 'codex' ? '<span class="chip cdx">codex</span>' : ''}${(a.prs || []).slice(-2).map(prChip).join('')}${clashes.join('')}${a.branch ? `<span class="chip alt">${esc(a.branch)}</span>` : ''}<span class="time">${AGE(now - (a.since || now))}</span></div>
+          <div class="ch"><span class="chip">${esc(a.project || '?')}</span>${a.host ? `<span class="chip alt">${esc(a.host)}</span>` : ''}${engineChip(a.engine)}${(a.prs || []).slice(-2).map(prChip).join('')}${clashes.join('')}${a.branch ? `<span class="chip alt">${esc(a.branch)}</span>` : ''}<span class="time">${AGE(now - (a.since || now))}</span></div>
           ${band.title ? `<div class="band" style="background:${band.css}" title="${esc(band.title)}"></div>` : ''}
         </div></div>`;
     }).join('');
@@ -3082,7 +3090,7 @@
         reply.className = 'timerReply';
         const name = document.createElement('div');
         name.className = 'timerName';
-        name.textContent = `${prompt.name} · ${prompt.provider === 'claude' ? 'OPUS LOW' : 'SOL LOW'}`;
+        name.textContent = `${prompt.name} · ${prompt.provider === 'claude' ? 'OPUS LOW' : prompt.provider === 'antigravity' ? 'GEMINI LOW' : 'SOL LOW'}`;
         const fact = document.createElement('div');
         fact.className = 'timerFact';
         fact.textContent = prompt.fact;

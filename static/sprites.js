@@ -704,9 +704,12 @@ window.SP = (() => {
   };
 
   PR.quotaVat = (g, x, y, shape, fill, color, t, provider) => {
-    const codex = provider === 'codex', width = { vat: 6, half: 3, small: 2 }[shape] ?? 8;
-    const glass = codex ? '#8eaec4' : '#b09b88';
-    const rows = shape === 'small' ? [1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1] :
+    const codex = provider === 'codex', agy = provider === 'antigravity', width = { vat: 6, half: 3, small: 2 }[shape] ?? 8;
+    const glass = codex ? '#8eaec4' : agy ? '#7ec4be' : '#b09b88';
+    const rows = agy
+      ? (shape === 'small' ? [1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2]
+        : [1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 5].map(v => Math.min(width, v)))
+      : shape === 'small' ? [1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1] :
       [width - 3, width - 3, width - 2, width - 1, width, width, width, width, width, width, width,
         width, width, width, width, width, width, width, width, width - 1, width - 1, width - 2];
     const cx = x + 8, bottom = y + 24, top = bottom - rows.length + 1, neckY = top - 3;
@@ -742,10 +745,10 @@ window.SP = (() => {
         if (liquid) rc(g, cx - half + 1, yy, half * 2 - 1, 1, liquid[2]);
       }
     });
-    const neck = codex ? width : { half: 1, small: 1 }[shape] ?? 3;
-    rc(g, cx - neck, neckY, neck * 2 + 1, 2, codex ? '#657e99' : '#9b663c');
-    rc(g, cx - neck + 1, neckY + 2, neck * 2 - 1, 1, codex ? '#c1d6e5' : '#e5b572');
-    const glintX = width > 3 ? cx - 2 + ((t * 2 + x) % 3 | 0) : cx;
+    const neck = codex ? width : agy ? 2 : { half: 1, small: 1 }[shape] ?? 3;
+    rc(g, cx - neck, neckY, neck * 2 + 1, 2, codex ? '#657e99' : agy ? '#6c629c' : '#9b663c');
+    rc(g, cx - neck + 1, neckY + 2, neck * 2 - 1, 1, codex ? '#c1d6e5' : agy ? '#d6ccff' : '#e5b572');
+    const glintX = !agy && width > 3 ? cx - 2 + ((t * 2 + x) % 3 | 0) : cx;
     if (total > 2) px(g, glintX, bottom - Math.max(1, Math.round((rows.length - 3) * total / 100)), '#f0ecff');
   };
 

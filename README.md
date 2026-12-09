@@ -34,12 +34,15 @@ and re-reading the tail if a file is rewritten. It also watches the same paths o
 `python3`, which scans incrementally and streams a snapshot back whenever something changes
 (and every 30 seconds regardless). The session reconnects after a drop and closes when the
 dashboard stops. Remote agents are namespaced and displayed as demons; with several hosts, each
-later host's demons wear their own colors and duel the others. OpenAI Codex
-CLI sessions are tracked the same way from `~/.codex/sessions/**/rollout-*.jsonl` —
-they appear as hooded agents with a `codex` chip, and one-shot `codex exec` runs (including
+later host's demons wear their own colors and duel the others. OpenAI Codex CLI sessions are tracked the same way from `~/.codex/sessions/**/rollout-*.jsonl` —
+they appear with a `codex` chip, and one-shot `codex exec` runs (including
 codex review subagents) finish and leave instead of waiting for input. Codex subagents are
 titled by their task name; Codex encrypts the messages between its agents, so their text is not
-shown. From the
+shown. Google Antigravity sessions are tracked from
+`~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`, reading titles,
+workspaces, subagent hierarchy, and run status from `conversation_summaries.db` and `history.jsonl` —
+they appear with an `agy` chip, track their `agy` process tree via `presence/*.lock`, and display
+their Gemini and Claude/GPT quota in a conical flask via `agy usage --json`. From the
 last few events it infers a status for each agent:
 
 | status     | meaning                                   | where the wizard goes        |
@@ -77,8 +80,8 @@ The laboratory reserves floor space around the cauldron to keep its circle visib
 Biggles can accidentally summon Lucipurr by sitting in the circle, and Earl Grey's
 landings briefly scatter nearby runes.
 
-Each desk carries a candle that burns down as the agent's context window fills (Claude
-usage over a 1M-token window; Codex usage over its reported window) and is relit by
+Each desk carries a candle that burns down as the agent's context window fills (Claude and
+Antigravity usage over a 1M-token window; Codex usage over its reported window) and is relit by
 compaction. Sparks around a busy wizard show reasoning effort: gold for max, violet for xhigh,
 blue for high. The journal header lists model, effort, context, lines added and removed, cost,
 and turns, along with pull request chips and links to any servers the agent's processes
@@ -87,7 +90,8 @@ refreshed every minute: green passing, gold pending, red failing, violet merged.
 running the `pr-watch` skill reads "WATCHING PR".
 
 Paper birds carry messages between agents: Claude `SendMessage` calls (to subagents, sessions,
-or named agents), Codex `send_message`, `followup_task`, and `send_message_to_thread` calls, and the tower's own
+or named agents), Codex `send_message`, `followup_task`, and `send_message_to_thread` calls,
+Antigravity `send_message` calls, and the tower's own
 `continue` after a usage limit. Each appears in both agents' quest history. Two agents that
 edited the same file within 30 minutes are joined by crossed wands, with a roster chip naming
 the other; a parent and its own apprentice are exempt.
@@ -197,7 +201,7 @@ grey dozing. **ANNALS** in the header shows a daily chronicle (agent-hours, turn
 sessions, and the median time a finished turn waited for your next prompt) and a library of
 finished quests. A session is shelved as a book when it leaves the tower; books also appear on
 the laboratory shelves, where hovering shows the final reply and clicking copies a resume command
-(`claude --resume`, `codex resume`, or the same over `ssh -t` for remote sessions). The chronicle
+(`claude --resume`, `codex resume`, `agy --resume`, or the same over `ssh -t` for remote sessions). The chronicle
 and library are kept in `$CODEX_HOME/wizard-factory/` (default `~/.codex/wizard-factory/`); remote
 hosts keep their own chronicle, which the dashboard adds in.
 

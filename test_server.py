@@ -84,7 +84,7 @@ class TranscriptScanTest(unittest.TestCase):
             old = paths[-1]
             os.utime(old, (now - server.FRESH_SEC - 1, now - server.FRESH_SEC - 1))
             with patch.object(server, 'PROJECTS', projects), patch.object(server, 'CODEX', sessions), \
-                    patch.object(server, 'FILES', {}):
+                    patch.object(server, 'ANTIGRAVITY', root / 'gemini'), patch.object(server, 'FILES', {}):
                 server.scan_once(now)
                 self.assertEqual(set(server.FILES), set(paths[:-1]))
                 with old.open('a') as f:
@@ -106,7 +106,7 @@ class TranscriptScanTest(unittest.TestCase):
                 return json.dumps({'type': 'custom-title', 'customTitle': text}) + '\n'
             transcript.write_text(title('first'))
             with patch.object(server, 'PROJECTS', root), patch.object(server, 'CODEX', root / 'sessions'), \
-                    patch.object(server, 'FILES', {}):
+                    patch.object(server, 'ANTIGRAVITY', root / 'gemini'), patch.object(server, 'FILES', {}):
                 os.utime(transcript, (now, now))
                 server.scan_once(now)
                 self.assertEqual(server.FILES[transcript].custom_title, 'first')
@@ -119,6 +119,69 @@ class TranscriptScanTest(unittest.TestCase):
                 os.utime(transcript, (now + 2, now + 2))
                 server.scan_once(now + 2)
                 self.assertEqual(server.FILES[transcript].custom_title, 'final')
+
+    def test_discovers_antigravity_transcripts_metadata_wal_and_history_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, now = Path(directory), 1800000000
+            app = root / 'gemini' / 'antigravity-cli'
+            cid = 'f476ba0d-c6cd-4478-ac08-d10255e379c6'
+            repo = root / 'wizard-factory'
+            (repo / '.git').mkdir(parents=True)
+            (repo / '.git' / 'HEAD').write_text('ref: refs/heads/ben/agy\n')
+            transcript = app / 'brain' / cid / '.system_generated' / 'logs' / 'transcript.jsonl'
+            transcript.parent.mkdir(parents=True)
+            step0 = {'step_index': 0, 'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+                     'created_at': '2026-12-09T01:00:00Z', 'content': '<USER_REQUEST>\nAdd antigravity\n</USER_REQUEST>'}
+            pad = {'step_index': 1, 'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE',
+                   'created_at': '2026-12-09T01:00:01Z', 'content': 'x' * 2048}
+            transcript.write_text(json.dumps(step0) + '\n' + (json.dumps(pad) + '\n') * 300)
+            os.utime(transcript, (now, now))
+            (app / 'history.jsonl').write_text(json.dumps({'conversationId': cid, 'workspace': str(repo)}) + '\n')
+            (app / 'annotations').mkdir()
+            (app / 'annotations' / f'{cid}.pbtxt').write_text('title:"From Annotation"\n')
+            with patch.object(server, 'PROJECTS', root / 'projects'), patch.object(server, 'CODEX', root / 'sessions'), \
+                    patch.object(server, 'ANTIGRAVITY', root / 'gemini'), patch.object(server, 'FILES', {}), \
+                    patch.object(server, 'AGY_META', {}), patch.object(server, 'AGY_HISTORY', {}):
+                server.scan_once(now)
+                fs = server.FILES[transcript]
+                self.assertEqual((fs.engine, fs.id, fs.cwd, fs.branch, fs.custom_title, fs.quest),
+                                 ('antigravity', cid, str(repo), 'ben/agy', 'From Annotation', 'Add antigravity'))
+                self.assertFalse(any(kind == 'human' for _, kind in fs.beats))
+                # Now create a WAL-mode conversation_summaries.db and verify updates are picked up.
+                db_path = app / 'conversation_summaries.db'
+                with server.closing(server.sqlite3.connect(db_path)) as db:
+                    db.execute('PRAGMA journal_mode=WAL')
+                    db.execute('CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, '
+                               'workspace_uris text, status text, parent_conversation_id text, agent_name text, '
+                               'not_fully_idle integer, killed integer)')
+                    db.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                               (cid, 'DB Title', json.dumps([repo.as_uri()]), 'CASCADE_RUN_STATUS_RUNNING', '', '', 1, 0))
+                    db.commit()
+                server.scan_once(now + 1)
+                self.assertEqual((fs.custom_title, fs.agy_status, fs.agy_not_fully_idle),
+                                 ('DB Title', 'CASCADE_RUN_STATUS_RUNNING', True))
+                with server.closing(server.sqlite3.connect(db_path)) as db:
+                    db.execute('UPDATE conversation_summaries SET title = ?, status = ?, not_fully_idle = 0',
+                               ('Renamed DB Title', 'CASCADE_RUN_STATUS_IDLE'))
+                    db.commit()
+                server.scan_once(now + 2)
+                self.assertEqual((fs.custom_title, fs.agy_status, fs.agy_not_fully_idle),
+                                 ('Renamed DB Title', 'CASCADE_RUN_STATUS_IDLE', False))
+
+    def test_read_processes_tracks_agy_process_trees_and_cwds(self):
+        cid = 'f476ba0d-c6cd-4478-ac08-d10255e379c6'
+        ps_out = '100 1 12.5 20480 /Users/ben/.local/bin/agy --remote-control\n101 100 5.0 10240 python3 test.py\n'
+        lsof_agy = ['p100', 'fcwd', 'n/Users/ben/wizard-factory', 'f88', f'n/Users/ben/.gemini/antigravity-cli/presence/{cid}.lock']
+        lsof_ports = ['p101', 'n127.0.0.1:8080']
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(server.os.environ, {'CLAUDE_CONFIG_DIR': directory}), \
+                patch.object(server, 'LINEAGE', {}), \
+                patch.object(server.subprocess, 'run', return_value=MagicMock(stdout=ps_out)), \
+                patch.object(server, 'lsof', side_effect=[lsof_agy, lsof_ports]):
+            _, loads, strays, agy_cwds = server.read_processes()
+        self.assertEqual(agy_cwds, {cid: '/Users/ben/wizard-factory'})
+        self.assertEqual(loads[cid], {'cpu': 17.5, 'rss': 30720 * 1024, 'procs': 2, 'ports': [8080]})
+        self.assertEqual(strays, [])
 
 
 class RemoteAgentsTest(unittest.TestCase):
@@ -155,10 +218,11 @@ class RemoteAgentsTest(unittest.TestCase):
     def test_ignores_malformed_remote_agents(self):
         self.assertEqual(server.remote_agents('mage-tower', {'agents': [None, {}]}), [])
 
-    def test_extracts_codex_and_claude_quotas_for_remote_usage_probe(self):
+    def test_extracts_codex_claude_and_antigravity_quotas_for_remote_usage_probe(self):
         payload = {'agents': [], 'quotas': [
             {'id': 'claude:active', 'provider': 'claude', 'period': 'weekly', 'left': 30, 'origins': ['local']},
             {'id': 'other', 'provider': 'other'},
+            {'id': 'antigravity:a', 'provider': 'antigravity', 'period': 'weekly', 'left': 45, 'origins': ['local']},
             {'id': 'work', 'provider': 'codex', 'period': 'weekly', 'left': 60, 'origins': ['local'],
              'timerPrompt': {'status': 'sent', 'fact': 'A remote timer fact'}},
         ]}
@@ -168,6 +232,8 @@ class RemoteAgentsTest(unittest.TestCase):
         self.assertEqual(snapshot['agents'], [])
         self.assertEqual(snapshot['quotas'], [{
             'id': 'claude:active', 'provider': 'claude', 'period': 'weekly', 'left': 30, 'origins': ['remote'],
+        }, {
+            'id': 'antigravity:a', 'provider': 'antigravity', 'period': 'weekly', 'left': 45, 'origins': ['remote'],
         }, {
             'id': 'work', 'provider': 'codex', 'period': 'weekly', 'left': 60, 'origins': ['remote'],
             'timerPrompt': {'status': 'sent', 'fact': 'A remote timer fact'},
@@ -379,9 +445,13 @@ class QuotaTest(unittest.TestCase):
             (home / 'auth.json').write_text(json.dumps({'tokens': {'account_id': identity, 'id_token': f'x.{claims}.x'}}))
         (config / 'accounts.json').write_text(json.dumps({'Listed': '../a'}))
         env = patch.dict(server.os.environ, {'XDG_CONFIG_HOME': str(self.root), 'CODEX_HOME': str(self.a),
-                                            'CLAUDE_CONFIG_DIR': str(self.root / 'claude')})
+                                            'CLAUDE_CONFIG_DIR': str(self.root / 'claude'),
+                                            'ANTIGRAVITY_HOME': str(self.root / 'antigravity')})
         env.start()
         self.addCleanup(env.stop)
+        cache = patch.object(server, 'AGY_QUOTA_CACHE', (0.0, []))
+        cache.start()
+        self.addCleanup(cache.stop)
 
     def cli(self, args, **kwargs):
         config = Path(args[args.index('--config') + 1]) if '--config' in args else None
@@ -612,6 +682,128 @@ class QuotaTest(unittest.TestCase):
     def test_unreadable_auth_does_not_match_another_account(self):
         (self.a / 'auth.json').write_text('{}')
         self.assertIsNone(server.account_id(self.a))
+
+    def test_antigravity_quota_parses_caches_expires_and_falls_back_on_error(self):
+        agy_home = self.root / 'antigravity'
+        agy_home.mkdir()
+        (agy_home / 'antigravity-oauth-token').write_text(json.dumps({'id_token_email': 'wizard@example.com', 'token': 'x'}))
+        usage = {'command': {'name': 'usage', 'data': {'groups': [
+            {'name': 'Gemini Models', 'buckets': [
+                {'window': 'weekly', 'remaining_fraction': 0.384, 'reset_time': '2026-12-14T18:00:00Z'},
+                {'window': '5h', 'remaining_fraction': 0.366, 'reset_time': '2026-12-09T02:00:00Z'},
+            ]},
+            {'name': 'Claude and GPT models', 'buckets': [
+                {'window': 'weekly', 'remaining_fraction': 1},
+                {'window': '5h', 'remaining_fraction': 1},
+            ]},
+        ]}}}
+        ok = MagicMock(returncode=0, stdout=json.dumps(usage), stderr='')
+        fail = MagicMock(returncode=1, stdout='', stderr='offline')
+        t0 = server.epoch('2026-12-09T01:00:00Z')
+        with patch.object(server.shutil, 'which', return_value='/usr/local/bin/agy'), \
+                patch.object(server.subprocess, 'run', side_effect=[ok, fail]) as run, \
+                patch.object(server.time, 'time', side_effect=[t0, t0 + 60, t0 + 3601]):
+            first = server.antigravity_quota()
+            second = server.antigravity_quota()  # cached within TTL
+            stale = server.antigravity_quota()   # 5h reset passed -> refresh fails -> stale cache
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[0], ['/usr/local/bin/agy', 'usage', '--json'])
+        self.assertEqual((first[0]['provider'], first[0]['name'], first[0]['left'], first[0]['resets_left']),
+                         ('antigravity', 'wizard@example.com', 38.4, 0))
+        self.assertEqual([(p['name'], p['left']) for p in first[0]['parts']],
+                         [('Gemini', 38.4), ('Gemini (5h)', 36.6), ('Claude & GPT', 100)])
+        self.assertEqual(second, first)
+        self.assertTrue(stale[0]['stale'])
+        self.assertEqual(stale[0]['left'], 38.4)
+
+    def test_account_quotas_merges_antigravity_and_handles_missing_token_quota_cli(self):
+        agy_home = self.root / 'antigravity'
+        agy_home.mkdir()
+        (agy_home / 'antigravity-oauth-token').write_text(json.dumps({'id_token_email': 'wizard@example.com', 'token': {'t': 'x'}}))
+        agy_row = {'id': 'antigravity:' + server.antigravity_id(), 'loginId': server.antigravity_id(),
+                   'name': 'wizard@example.com', 'provider': 'antigravity', 'origins': ['local'], 'left': 55, 'resets_left': 0}
+        with patch.object(server, 'daemon_quota', return_value=None), \
+                patch.object(server, 'antigravity_quota', return_value=[agy_row]), \
+                patch.object(server.subprocess, 'run', side_effect=FileNotFoundError('token-quota')):
+            self.assertEqual(server.account_quotas(False), [agy_row])
+            self.assertEqual(server.account_quotas(True), [agy_row])
+
+    def test_account_quotas_accepts_antigravity_entries_from_token_quota(self):
+        agy_home = self.root / 'antigravity'
+        agy_home.mkdir()
+        (agy_home / 'antigravity-oauth-token').write_text(json.dumps({'id_token_email': 'wizard@example.com', 'token': {'t': 'x'}}))
+        ident = server.antigravity_id()
+        rows = [
+            dict(name='Listed', provider='codex', weeklyUsedPercent=20, weeklyResetsAt=123, availableResets=0, error=None),
+            dict(name='Gemini', provider='antigravity', loginId=ident, weeklyUsedPercent=40, weeklyResetsAt=456,
+                 availableResets=None, error=None, timerPrompt={'status': 'sent', 'fact': 'A Gemini fact.'}),
+        ]
+        proc = MagicMock(returncode=0, stdout=json.dumps({'accounts': rows}), stderr='')
+        with patch.object(server, 'daemon_quota', return_value=None), \
+                patch.object(server, 'antigravity_quota', return_value=[]) as agy_local, \
+                patch.object(server.subprocess, 'run', return_value=proc):
+            quotas = server.account_quotas(True)
+        agy_local.assert_not_called()
+        self.assertEqual([(q['provider'], q['left'], q['resets_left'], q['origins']) for q in quotas],
+                         [('codex', 80, 0, ['local']), ('antigravity', 60, 0, ['local'])])
+        self.assertEqual(quotas[1]['timerPrompt']['fact'], 'A Gemini fact.')
+
+    def test_failed_custom_antigravity_account_does_not_collide_with_active_login(self):
+        agy_home = self.root / 'antigravity'
+        agy_home.mkdir()
+        (agy_home / 'antigravity-oauth-token').write_text(json.dumps({'id_token_email': 'wizard@example.com', 'token': {'t': 'x'}}))
+        ident = server.antigravity_id()
+        (self.root / 'codex-quota/accounts.json').write_text(json.dumps({'antigravity': {'Personal': None, 'Work': '../agy-work'}}))
+        rows = [
+            dict(id='Personal', name='Personal', provider='antigravity', loginId=ident, weeklyUsedPercent=30,
+                 weeklyResetsAt=456, availableResets=None, error=None),
+            dict(id='Work', name='Work', provider='antigravity', loginId=None, weeklyUsedPercent=None,
+                 weeklyResetsAt=None, availableResets=None, error='Antigravity login expired; run agy to sign in'),
+        ]
+        proc = MagicMock(returncode=1, stdout=json.dumps({'accounts': rows}), stderr='')
+        with patch.object(server, 'daemon_quota', return_value=None), \
+                patch.object(server, 'antigravity_quota', return_value=[]) as agy_local, \
+                patch.object(server.subprocess, 'run', return_value=proc):
+            quotas = server.account_quotas(True)
+        agy_local.assert_not_called()
+        self.assertEqual([(q['id'], q['origins']) for q in quotas],
+                         [(f'antigravity:{ident}', ['local']), ('antigravity:Work', [])])
+
+    def test_malformed_agy_usage_and_sqlite_nulls_do_not_crash_scans(self):
+        agy_home = self.root / 'antigravity'
+        agy_home.mkdir()
+        (agy_home / 'antigravity-oauth-token').write_text(json.dumps({'id_token_email': 'wizard@example.com', 'token': {'t': 'x'}}))
+        for bad in ('null', '[]', '{"command":"bad"}', '{"command":{"data":{"groups":"bad"}}}'):
+            proc = MagicMock(returncode=0, stdout=bad, stderr='')
+            with patch.object(server, 'AGY_QUOTA_CACHE', (0, [])), \
+                    patch.object(server.shutil, 'which', return_value='/usr/local/bin/agy'), \
+                    patch.object(server.subprocess, 'run', return_value=proc):
+                self.assertEqual(server.antigravity_quota(), [])
+        db_path = agy_home / 'conversation_summaries.db'
+        with server.closing(server.sqlite3.connect(db_path)) as db:
+            db.execute('CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, status TEXT, parent_conversation_id TEXT, agent_name TEXT, not_fully_idle INT, killed INT)')
+            db.execute('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                       ('cid-null', None, 123, None, None, None, 0, 0))
+            db.commit()
+        with patch.object(server, 'AGY_META', {}):
+            meta = server.antigravity_meta(agy_home)
+        self.assertEqual(meta['cid-null']['title'], None)
+        self.assertEqual(meta['cid-null']['cwd'], None)
+
+    def test_sectioned_config_with_only_antigravity_passes_config_to_token_quota(self):
+        (self.root / 'codex-quota/accounts.json').write_text(json.dumps({'antigravity': {'Work': None}}))
+        proc = MagicMock(returncode=0, stdout=json.dumps({'accounts': [
+            dict(name='Work', provider='antigravity', loginId='id-1', weeklyUsedPercent=10,
+                 weeklyResetsAt=None, availableResets=None, error=None),
+        ]}), stderr='')
+        with patch.object(server, 'daemon_quota', return_value=None), \
+                patch.object(server, 'antigravity_quota', return_value=[]), \
+                patch.object(server.subprocess, 'run', return_value=proc) as run:
+            quotas = server.account_quotas(True)
+        self.assertIn('--config', run.call_args.args[0])
+        self.assertNotIn('--claude-only', run.call_args.args[0])
+        self.assertEqual([(q['provider'], q['left'], q['resets_left']) for q in quotas],
+                         [('antigravity', 90, 0)])
 
 
 if __name__ == '__main__':

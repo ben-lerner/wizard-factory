@@ -76,7 +76,7 @@ class ClaudeSignalsTest(unittest.TestCase):
             path.write_text(''.join(json.dumps(line) + '\n' for line in lines))
             os.utime(path, (NOW, NOW))
             with patch.object(server, 'PROJECTS', Path(directory)), patch.object(server, 'CODEX', Path(directory) / 'none'), \
-                    patch.object(server, 'FILES', {}):
+                    patch.object(server, 'ANTIGRAVITY', Path(directory) / 'gemini'), patch.object(server, 'FILES', {}):
                 server.scan_once(NOW)
                 fs = server.FILES[path]
                 server.retail(fs, path.stat().st_size)
@@ -197,6 +197,128 @@ class CodexSignalsTest(unittest.TestCase):
         self.assertEqual((fs.quest, list(fs.chat), list(fs.touched)), (None, [], ['/src/own.py']))
 
 
+def agy_transcript(cid, rows, start=0):
+    fs = server.FileState(Path(f'/tmp/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl'))
+    for i, row in enumerate(rows):
+        fs.feed({'step_index': i, 'created_at': stamp(start + i), **row})
+    return fs
+
+
+class AntigravitySignalsTest(unittest.TestCase):
+    def test_parses_user_requests_model_effort_context_tools_prs_and_compaction(self):
+        cid = '11111111-1111-1111-1111-111111111111'
+        fs = agy_transcript(cid, [
+            {'source': 'USER_EXPLICIT', 'type': 'USER_INPUT', 'status': 'DONE',
+             'content': '<USER_REQUEST>\nFix the flaky query\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>'},
+            {'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'model': 'gemini-4-neon-xhigh',
+             'input_tokens': 12_000, 'cache_read_tokens': 240_000, 'output_tokens': 300,
+             'tool_calls': [
+                 {'name': 'read_file', 'args': {'Path': '"/Users/ben/.agents/skills/pr-watch/SKILL.md"'}},
+                 {'name': 'edit_file', 'args': {'Path': '"/src/app.py"'}},
+                 {'name': 'call_mcp_tool', 'args': {'ServerName': '"linear"', 'ToolName': '"list_issues"', 'Arguments': '{"query":"flaky"}'}},
+                 {'name': 'run_command', 'args': {'CommandLine': '"gt submit --stack"'}},
+             ]},
+            {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'step_index': 2, 'content': 'skill text'},
+            {'source': 'MODEL', 'type': 'GENERIC', 'status': 'DONE', 'step_index': 5,
+             'content': 'Submitted https://app.graphite.com/github/pr/arcana/tower/99'},
+        ])
+        fs.cwd = '/src'
+        # Two tools still pending (steps 3 and 4) -> stays working on the next remaining pending tool.
+        self.assertEqual((fs.last_kind, fs.model, fs.effort, fs.skill), ('tool_use', 'gemini-4-neon', 'xhigh', 'pr-watch'))
+        self.assertEqual((fs.ctx, fs.prs, list(fs.touched)), ([252_000, server.ANTIGRAVITY_WINDOW],
+                         {'arcana/tower#99': {'repo': 'arcana/tower', 'number': 99}}, ['/src/app.py']))
+        self.assertEqual((fs.tool, fs.detail), ('edit_file', 'app.py'))
+        fs.feed({'step_index': 3, 'created_at': stamp(6), 'type': 'GENERIC', 'status': 'DONE', 'content': 'edited'})
+        self.assertEqual((fs.last_kind, fs.tool, fs.detail), ('tool_use', 'mcp__linear__list_issues', 'flaky'))
+        fs.feed({'step_index': 4, 'created_at': stamp(7), 'type': 'GENERIC', 'status': 'DONE', 'content': '[]'})
+        self.assertEqual(fs.last_kind, 'tool_result')
+        fs.feed({'step_index': 6, 'created_at': stamp(8), 'type': 'CHECKPOINT', 'status': 'DONE',
+                 'input_tokens': 500_000, 'cache_read_tokens': 14_000, 'output_tokens': 5000})
+        fs.feed({'step_index': 7, 'created_at': stamp(9), 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+                 'model': 'gemini-4-neon-xhigh', 'content': 'Fixed and submitted.'})
+        a = fs.payload(0)
+        self.assertEqual((a['quest'], a['turns'], a['compactions']), ('Fix the flaky query', 1, 1))
+        self.assertEqual([(c['role'], c['text']) for c in a['chat']],
+                         [('user', 'Fix the flaky query'), ('agent', 'Fixed and submitted.')])
+        self.assertEqual(a['feats']['graphite'], 1)
+
+    def test_subagents_missives_worktrees_and_roles_link_cleanly(self):
+        parent_id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        child_id = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+        preamble = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n'
+        parent = agy_transcript(parent_id, [
+            {'type': 'USER_INPUT', 'content': '<USER_REQUEST>\nReview the diff\n</USER_REQUEST>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'tool_calls': [
+                {'name': 'invoke_subagent', 'args': {'Role': '"Stack Reviewer"', 'TypeName': '"research"', 'Prompt': '"Check the diff"'}},
+            ]},
+            {'type': 'GENERIC', 'step_index': 2, 'content': f'Created the following subagent:\n{{"conversationId": "{child_id}"}}'},
+            {'type': 'SYSTEM_MESSAGE', 'step_index': 3,
+             'content': f'{preamble}<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-14T10:01:00Z sender={child_id} priority=MESSAGE_PRIORITY_HIGH content=Looks clean.\n</SYSTEM_MESSAGE>'},
+        ])
+        parent.cwd = '/Users/ben/espresso'
+        child = agy_transcript(child_id, [
+            {'type': 'SYSTEM_MESSAGE', 'step_index': 0,
+             'content': f'{preamble}<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-14T10:00:05Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Perform an independent read-only review of the uncommitted diff in this repository\n</SYSTEM_MESSAGE>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'tool_calls': [
+                {'name': 'send_message', 'args': {'Recipient': f'"{parent_id}"', 'Message': '"Looks clean."'}},
+            ]},
+        ])
+        child.cwd = f'/Users/ben/.gemini/antigravity-cli/worktrees/{parent_id}/subagent-Stack-Reviewer-research-1234abcd'
+        states = [parent, child]
+        self.assertEqual([(m['from'], m['text']) for m in parent.inbox], [(child_id, 'Looks clean.')])
+        ags = server.link_agents([fs.payload(0) for fs in states], states, NOW)
+        self.assertEqual((ags[1]['kind'], ags[1]['parent'], ags[1]['title'], ags[1]['quest'], ags[1]['project']),
+                         ('sub', parent_id, 'Stack Reviewer', 'Perform an independent read-only review of the uncommitted diff in this repository', 'espresso'))
+        self.assertEqual(ags[0]['feats']['spawn'], 1)
+        self.assertEqual([(m['to'], m['text']) for m in ags[1]['missives']], [(parent_id, 'Looks clean.')])
+        self.assertEqual(ags[0]['inbox'], [])
+        parent.feed({'step_index': 4, 'created_at': stamp(40), 'type': 'SYSTEM_MESSAGE',
+                     'content': f'{preamble}<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-14T10:02:00Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[Notice] All your subagents and background tasks have been stopped\n</SYSTEM_MESSAGE>'})
+        self.assertEqual((parent.last_kind, parent.pending_tools), ('interrupted', {}))
+
+    def test_background_schedule_db_status_questions_and_errors_derive_accurately(self):
+        cid = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+        fs = agy_transcript(cid, [
+            {'type': 'USER_INPUT', 'content': '<USER_REQUEST>\nWatch PR\n</USER_REQUEST>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'tool_calls': [
+                {'name': 'schedule', 'args': {'DurationSeconds': '60', 'Prompt': '"Run next pr-watch pass"'}},
+            ]},
+            {'type': 'GENERIC', 'step_index': 2, 'status': 'RUNNING', 'content': 'Tool is running as a background task'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 3, 'content': 'Waiting for CI.'},
+        ])
+        now = fs.last_ts + 20
+        fs.mtime = fs.last_ts
+        fs.agy_status, fs.agy_not_fully_idle = 'CASCADE_RUN_STATUS_IDLE', True
+        fs.derive(now)
+        self.assertEqual((fs.status, fs.skill, fs.turns), ('working', 'pr-watch', 0))
+        fs.agy_not_fully_idle = False
+        fs.derive(now)
+        self.assertEqual(fs.status, 'waiting')
+        fs.agy_status = 'CASCADE_RUN_STATUS_WAITING_FOR_USER'
+        fs.derive(now)
+        self.assertEqual(fs.status, 'attention')
+        fs.feed({'step_index': 4, 'created_at': stamp(29), 'type': 'ERROR_MESSAGE',
+                 'error': 'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp: no route to host'})
+        self.assertEqual((fs.last_kind, fs.feats['limit']), ('interrupted', 0))
+        fs.feed({'step_index': 5, 'created_at': stamp(30), 'type': 'ERROR_MESSAGE', 'error': 'HTTP 429 quota exceeded'})
+        self.assertEqual((fs.last_kind, fs.feats['limit']), ('interrupted', 1))
+        fs.feed({'step_index': 6, 'created_at': stamp(31), 'type': 'PLANNER_RESPONSE', 'tool_calls': [
+            {'name': 'ask_question', 'args': {'questions': '[{"question":"Ship it?"}]'}}]})
+        self.assertEqual((fs.tool, fs.detail), ('ask_question', 'Ship it?'))
+        fs.feed({'step_index': 7, 'created_at': stamp(32), 'type': 'GENERIC', 'status': 'DONE', 'content': 'A1: Yes'})
+        self.assertEqual(fs.chat[-1]['text'], 'Yes')
+        # Subagents waiting on background tasks stay working; killed sessions never stay working/attention.
+        sub = agy_transcript('dddddddd-dddd-dddd-dddd-dddddddddddd', [
+            {'type': 'PLANNER_RESPONSE', 'step_index': 1, 'content': 'Waiting on background build.'},
+        ])
+        sub.kind, sub.mtime, sub.agy_status, sub.agy_not_fully_idle = 'sub', sub.last_ts, 'CASCADE_RUN_STATUS_IDLE', True
+        sub.derive(sub.last_ts + 20)
+        self.assertEqual(sub.status, 'working')
+        sub.agy_killed, sub.agy_status = True, 'CASCADE_RUN_STATUS_WAITING_FOR_USER'
+        sub.derive(sub.last_ts + 21)
+        self.assertEqual(sub.status, 'done')
+
+
 class AnnalsTest(unittest.TestCase):
     def test_chronicle_counts_busy_time_turns_prompts_and_reply_waits_once(self):
         beats = [(1000, 'user_text'), (1000, 'human'), (1010, 'tool_use'), (1070, 'tool_result'), (1080, 'assistant_text'),
@@ -226,7 +348,7 @@ class AnnalsTest(unittest.TestCase):
             path = Path(directory) / 'proj/s.jsonl'
             path.parent.mkdir()
             with patch.object(server, 'PROJECTS', Path(directory)), patch.object(server, 'CODEX', Path(directory) / 'none'), \
-                    patch.object(server, 'FILES', {}):
+                    patch.object(server, 'ANTIGRAVITY', Path(directory) / 'gemini'), patch.object(server, 'FILES', {}):
                 for text, mode in ((turns(0, 1, 2, 3, 4), 'w'), (turns(0, 1), 'w'), (turns(5, 6), 'a')):  # rewritten shorter, then extended
                     with path.open(mode) as f:
                         f.write(text)
@@ -237,8 +359,12 @@ class AnnalsTest(unittest.TestCase):
     def test_books_carry_a_resume_command_for_the_right_machine(self):
         local = server.book({'id': 'abc', 'engine': 'claude', 'cwd': '/src/my app', 'chat': [{'role': 'agent', 'text': 'Done.'}]})
         remote = server.book({'id': 'mage-tower:t1', 'host': 'mage-tower', 'engine': 'codex', 'cwd': '/src'})
+        agy = server.book({'id': 'a1', 'engine': 'antigravity', 'cwd': '/src/wf'})
+        agy_remote = server.book({'id': 'mage-tower:a2', 'host': 'mage-tower', 'engine': 'antigravity', 'cwd': '/src'})
         self.assertEqual((local['resume'], local['final']), ("cd '/src/my app' && claude --resume abc", 'Done.'))
         self.assertEqual(remote['resume'], "ssh -t mage-tower 'cd /src && codex resume t1'")
+        self.assertEqual(agy['resume'], 'cd /src/wf && agy --resume a1')
+        self.assertEqual(agy_remote['resume'], "ssh -t mage-tower 'cd /src && agy --resume a2'")
 
     def test_status_band_marks_busy_waiting_and_idle_stretches(self):
         fs = server.FileState(Path('/p/proj/s.jsonl'))

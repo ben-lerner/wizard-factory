@@ -38,7 +38,8 @@ class TaskTitlesTest(unittest.TestCase):
             transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {'id': 'test'}}) + '\n')
             index = root / 'session_index.jsonl'
             with patch.object(server, 'CODEX', sessions), patch.object(server, 'PROJECTS', root / 'projects'), \
-                 patch.object(server, 'FILES', {}), patch.object(server, 'OVERRIDES', {}), patch.object(server, 'DEAD', {}):
+                 patch.object(server, 'ANTIGRAVITY', root / 'gemini'), patch.object(server, 'FILES', {}), \
+                 patch.object(server, 'OVERRIDES', {}), patch.object(server, 'DEAD', {}):
                 for title in ['Original name', 'Renamed task']:
                     with index.open('a') as f:
                         f.write(json.dumps({'id': 'test', 'thread_name': title}) + '\n{partial\n')
@@ -54,7 +55,8 @@ class TaskTitlesTest(unittest.TestCase):
                                   + (json.dumps({'type': 'progress', 'text': 'x' * 1024}) + '\n') * 600
                                   + json.dumps({'type': 'user', 'message': {'content': 'Work'}}) + '\n')
             with patch.object(server, 'PROJECTS', root), patch.object(server, 'CODEX', root / 'sessions'), \
-                 patch.object(server, 'FILES', {}), patch.object(server, 'OVERRIDES', {}), patch.object(server, 'DEAD', {}):
+                 patch.object(server, 'ANTIGRAVITY', root / 'gemini'), patch.object(server, 'FILES', {}), \
+                 patch.object(server, 'OVERRIDES', {}), patch.object(server, 'DEAD', {}):
                 server.scan_once(time.time())
                 self.assertEqual(server.FILES[transcript].payload()['title'], 'Named desk')
 
@@ -68,7 +70,8 @@ class TaskTitlesTest(unittest.TestCase):
                 json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'review_architecture'}]}}) + '\n' +
                 (json.dumps({'type': 'progress', 'text': 'x' * 1024}) + '\n') * 600)
             with patch.object(server, 'PROJECTS', root), patch.object(server, 'CODEX', root / 'sessions'), \
-                    patch.object(server, 'FILES', {}), patch.object(server, 'OVERRIDES', {}), patch.object(server, 'DEAD', {}):
+                    patch.object(server, 'ANTIGRAVITY', root / 'gemini'), patch.object(server, 'FILES', {}), \
+                    patch.object(server, 'OVERRIDES', {}), patch.object(server, 'DEAD', {}):
                 server.scan_once(time.time())
                 self.assertEqual(server.FILES[transcript].payload()['title'], 'review architecture')
 

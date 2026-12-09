@@ -22,7 +22,7 @@ function scene(random = Math.random, Intl = globalThis.Intl) {
     sandbox.SP[name] = (...args) => { calls.push([name, ...args.slice(1)]); draw(...args); };
   }
   const source = fs.readFileSync('static/game.js', 'utf8').split('  // ---------- logo ----------')[0];
-  vm.runInContext(source + 'window.test = { reconcile, update, wizards, desks, deskSpace, separateActors, draw, drawWorkDesk, drawTaskLabel, drawUsageProbes, showUsageTip, showResourceTip, RESOURCE_BALLS, ballReading, pickAt, usageProbe, castSpell, castRay, updateBattle, updateSpells, drawGlowingEyes, cloudAnchor, SPELLS, PARTS, COURT, TABLES, startGame, updateRally, rallyPosition, drawRally, drawCourt, updateTableGames, updateBoardGame, drawTableGame, playGo, gameName, MTG, updateMagic, updateMagicCards, drawMagic, drawMagicFront, magicTipHTML, magicEvent, statusLine, callJudge, BREW, updateBrew, RITUALS, SIGIL_EVENTS, SIGIL_LINKS, SUMMON_CIRCLE, CAULDRON_SIGIL, sigilEvent, sigilLink, drawFloorSigils, cat, demonCat, catThink, canUseCat, updateDemonCat, finishDragonTravel, sigilGust, MIMIC, HAUNTED_TODOS, startMimic, updateMimic, spawnHauntedTodo, updateHauntedTodos, startDoorStandoff, standoffMove, getDoorStandoff: () => doorStandoff, blocked, route, dragon, dragonAtBar, shrinkLab, sortAgents, launchMissives, BIRDS, statusLine, emoteFor, earned, drawStrays, layout: () => ({ labExtra, labDown, labSteps, S }), setData: data => { lastData = data; } }; })();', sandbox);
+  vm.runInContext(source + 'window.test = { reconcile, update, wizards, desks, deskSpace, separateActors, draw, drawWorkDesk, drawTaskLabel, drawUsageProbes, showUsageTip, showResourceTip, RESOURCE_BALLS, ballReading, pickAt, usageProbe, castSpell, castRay, updateBattle, updateSpells, drawGlowingEyes, cloudAnchor, SPELLS, PARTS, COURT, TABLES, startGame, updateRally, rallyPosition, drawRally, drawCourt, updateTableGames, updateBoardGame, drawTableGame, playGo, gameName, MTG, updateMagic, updateMagicCards, drawMagic, drawMagicFront, magicTipHTML, magicEvent, statusLine, callJudge, BREW, updateBrew, RITUALS, SIGIL_EVENTS, SIGIL_LINKS, SUMMON_CIRCLE, CAULDRON_SIGIL, sigilEvent, sigilLink, drawFloorSigils, cat, demonCat, catThink, canUseCat, updateDemonCat, finishDragonTravel, sigilGust, MIMIC, HAUNTED_TODOS, startMimic, updateMimic, spawnHauntedTodo, updateHauntedTodos, startDoorStandoff, standoffMove, getDoorStandoff: () => doorStandoff, blocked, route, dragon, dragonAtBar, shrinkLab, sortAgents, launchMissives, BIRDS, statusLine, emoteFor, earned, drawStrays, tipHTML, bookHTML, assignBottles, drinkersOf, engineChip, layout: () => ({ labExtra, labDown, labSteps, S }), setData: data => { lastData = data; } }; })();', sandbox);
   return { ...sandbox.window.test, calls, element, SP: sandbox.SP, MAGIC: sandbox.MAGIC, ctx };
 }
 const agent = (id, status = 'working', parent = null) => ({ id, status, parent, kind: parent ? 'sub' : 'main', title: 'Fix wizard desks', tool: 'Bash', detail: 'npm test' });
@@ -1286,4 +1286,64 @@ test('remote crystals ignore local agents and strays until a remote host reports
   s.showResourceTip(crystal('local'), 0, 0);
   assert.match(s.element.innerHTML, /BIGGEST DRAW/);
   assert.match(s.element.innerHTML, /1 STRAY PROCESS/);
+});
+
+test('antigravity tools, chips, tooltips, and conical quota bottles integrate end to end', () => {
+  const s = scene();
+  const agy = { ...agent('agy-1'), engine: 'antigravity', origin: 'local', login: 'agy-login',
+    model: 'gemini-4-neon', effort: 'xhigh', tool: 'run_command', act: 'test', detail: 'pytest -q' };
+  const quota = { id: 'antigravity:agy-login', loginId: 'agy-login', name: 'wizard@example.com',
+    provider: 'antigravity', origins: ['local'], left: 38.4, resets_at: Date.now() / 1000 + 86400, resets_left: 0,
+    parts: [
+      { name: 'Gemini', left: 38.4, resets_at: Date.now() / 1000 + 86400 },
+      { name: 'Gemini (5h)', left: 36.6, resets_at: Date.now() / 1000 + 3600 },
+      { name: 'Claude & GPT', left: 100, resets_at: null },
+    ] };
+  s.setData({ agents: [agy], quotas: [quota] });
+  s.reconcile({ agents: [agy] });
+  s.assignBottles();
+  const w = s.wizards.get('agy-1');
+  assert.equal(s.statusLine(agy, w), 'TESTING: pytest -q');
+  assert.equal(s.emoteFor(w), 'flask');
+  assert.equal(w.sigil.mode, 'run');
+  assert.match(s.tipHTML(w), /ANTIGRAVITY · /);
+  assert.match(s.bookHTML({ engine: 'antigravity', project: 'wizard-factory', title: 'Add agy' }), /ANTIGRAVITY · /);
+  assert.equal(s.engineChip('antigravity'), '<span class="chip agy">agy</span>');
+  assert.equal(s.statusLine({ ...agy, status: 'attention' }, w), 'Antigravity needs your help (!)');
+  const ask = { ...agy, tool: 'ask_question', act: null, detail: 'Ship it?' };
+  s.reconcile({ agents: [ask] });
+  assert.equal(w.station, 'cafe');
+  assert.equal(w.sigil.mode, 'ask');
+  assert.equal(s.statusLine(ask, w), 'AWAITING YOUR ANSWER: Ship it?');
+  const probe = s.usageProbe('usage:antigravity:agy-login');
+  assert.deepEqual(s.drinkersOf(probe).map(a => a.id), ['agy-1']);
+  s.showUsageTip(probe, 0, 0);
+  assert.match(s.element.innerHTML, /ANTIGRAVITY/);
+  assert.match(s.element.innerHTML, /Gemini: 38% REMAINING/);
+  assert.match(s.element.innerHTML, /Gemini \(5h\): 37% REMAINING/);
+  assert.match(s.element.innerHTML, /Claude &amp; GPT: WINDOW NOT STARTED/);
+  assert.match(s.element.innerHTML, /DRINKERS:/);
+  // Conical flask silhouette widens from narrow top to wider bottom, distinct from Codex cylinder.
+  const widths = new Map();
+  s.ctx.fillRect = (x, y, width) => { if (s.ctx.fillStyle === '#7ec4be') widths.set(y, width); };
+  s.SP.PR.quotaVat(s.ctx, 10, 40, 'vat', 50, '#58d878', 0, 'antigravity');
+  const ys = [...widths.keys()].sort((a, b) => a - b);
+  assert.ok(ys.length >= 10 && widths.get(ys[0]) < widths.get(ys.at(-1)));
+});
+
+test('bottles match provider when loginId is shared and unprefixed browser tools stay on crystal', () => {
+  const s = scene();
+  const claudeAgent = { ...agent('c-1'), engine: 'claude', origin: 'local', login: 'shared-login', tool: 'take_snapshot' };
+  const agyAgent = { ...agent('a-1'), engine: 'antigravity', origin: 'local', login: 'shared-login', tool: 'search_web' };
+  const claudeQuota = { id: 'claude:shared-login:Claude', loginId: 'shared-login', name: 'Claude',
+    provider: 'claude', origins: ['local'], left: 70, resets_at: Date.now() / 1000 + 86400, resets_left: 0 };
+  const agyQuota = { id: 'antigravity:shared-login', loginId: 'shared-login', name: 'Gemini',
+    provider: 'antigravity', origins: ['local'], left: 50, resets_at: Date.now() / 1000 + 86400, resets_left: 0 };
+  s.setData({ agents: [claudeAgent, agyAgent], quotas: [claudeQuota, agyQuota] });
+  s.reconcile({ agents: [claudeAgent, agyAgent] });
+  s.assignBottles();
+  assert.deepEqual(s.drinkersOf(s.usageProbe('usage:claude:shared-login:Claude')).map(a => a.id), ['c-1']);
+  assert.deepEqual(s.drinkersOf(s.usageProbe('usage:antigravity:shared-login')).map(a => a.id), ['a-1']);
+  assert.equal(s.emoteFor(s.wizards.get('c-1')), 'scry');
+  assert.equal(s.emoteFor(s.wizards.get('a-1')), 'scry');
 });

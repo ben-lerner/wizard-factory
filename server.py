@@ -15,6 +15,7 @@ import bisect
 import ctypes
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -22,6 +23,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -29,17 +31,19 @@ import tempfile
 import threading
 import time
 from collections import Counter, defaultdict, deque, namedtuple
+from contextlib import closing
 from datetime import datetime
 from fnmatch import fnmatchcase
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from auto_continue import resume_limited
 
 ROOT = Path(__file__).resolve().parent
 PROJECTS = Path.home() / '.claude' / 'projects'
 CODEX = Path.home() / '.codex' / 'sessions'
+ANTIGRAVITY = Path.home() / '.gemini'
 SETTINGS = Path.home() / '.claude' / 'settings.json'
 HOOK_MARK = '#wizard-factory'
 HOOK_EVENTS = ['Notification', 'Stop', 'UserPromptSubmit', 'SessionStart', 'SessionEnd']
@@ -54,6 +58,8 @@ ABANDON_SEC, SUB_GONE_SEC = 2 * 3600, 150
 CHAT_TURNS, CHAT_CHARS = 30, 700
 LONG_RUN_SEC, MISSIVE_SEC, CLASH_SEC, BAND_SEC = 600, 15 * 60, 30 * 60, 3 * 3600
 CLAUDE_WINDOW = 1_000_000  # Opus and Fable 5.x sessions routinely pass 200k tokens before compacting
+ANTIGRAVITY_WINDOW = 1_000_000
+AGY_QUOTA_TTL = 300
 BUSY_BEATS = {'tool_use', 'tool_result', 'user_text', 'thinking'}
 STATUS_BEATS = BUSY_BEATS | {'assistant_text', 'interrupted'}
 TITLE_PROMPT = 'Name this coding task in 2-4 lowercase words joined by underscores'
@@ -62,6 +68,8 @@ MIME = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.pn
 
 FILES = {}      # path -> FileState
 CODEX_TITLES = (None, {})
+AGY_META, AGY_HISTORY = {}, {}  # app_dir -> (stat_key, dict)
+AGY_QUOTA_CACHE = (0.0, [])
 PR_STATES = {}  # 'owner/repo#n' -> CI summary from gh
 OVERRIDES = {}  # session_id -> latest hook event {event, ts, msg}
 DEAD = {}       # session_id -> epoch of SessionEnd hook
@@ -71,7 +79,7 @@ CODEX_DAEMON_LOGIN = None  # (home, login ID) from the running server
 TIMER_PROMPTS = []
 CPU_USAGE, CPU_TIMES = None, None
 LOCAL_RESOURCES = {}
-CLAUDE_SESSIONS, PROCS, ORPHANS, LINEAGE = [], {}, [], {}  # session files, agent id -> load, strays, pid -> origin
+CLAUDE_SESSIONS, PROCS, ORPHANS, LINEAGE, AGY_CWDS = [], {}, [], {}, {}  # session files, agent id -> load, strays, pid -> origin, agy cid -> cwd
 ANNALS = {'stamp': 0, 'seen': {}, 'shelved': set(), 'days': {}}  # change counter, main agents last seen, books written
 LOCK = threading.Lock()
 MACH = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True) if sys.platform == 'darwin' else None
@@ -123,6 +131,106 @@ def message_texts(content):
 
 PROMPT_WRAPPER = re.compile(r'\s*<(task|send_user_message_question_reply)>(.*?)(?:</\1>|$)', re.S)
 SEALED = re.compile(r'\s*gAAAAA[\w-]{20,}=*\s*')  # a Fernet token: Codex encrypts messages between its agents
+UUID_RE = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', re.I)
+AGY_REQUEST = re.compile(r'<USER_REQUEST>\s*(.*?)(?:</USER_REQUEST>|$)', re.S)
+AGY_META_TAG = re.compile(r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?(?:</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|$)', re.S)
+AGY_SYS_BLOCK = re.compile(r'(?:^|\n)<SYSTEM_MESSAGE>\s*(.*)', re.S)
+AGY_MSG = re.compile(r'\[Message\]\s+timestamp=\S+\s+sender=(\S+)\s+priority=\S+\s+content=(.*)', re.S)
+AGY_MODEL_EFFORT = re.compile(r'^(.+)-(low|medium|high|xhigh|max)$')
+AGY_SUBAGENT_ID = re.compile(r'"conversationId"\s*:\s*"([0-9a-f-]+)"')
+AGY_WORKTREE = re.compile(r'/\.gemini/antigravity[^/]*/worktrees/[^/]+/subagent-(.+?)-[a-z0-9_]+-[0-9a-f]{6,}$')
+AGY_ANSWER = re.compile(r'^A\d+:\s*(.+)$', re.M)
+AGY_PBTXT_TITLE = re.compile(r'title\s*:\s*"((?:\\.|[^"\\])*)"')
+AGY_LIMIT = re.compile(r'\b(?:quota|rate[\s_-]?limit|usage[\s_-]?limit|429|resource_exhausted)\b', re.I)
+AGY_PR_CMD = re.compile(r'\b(?:gh\s+pr\s+(?:create|view|checks|edit|merge|ready)|gt\s+(?:submit|ss|merge))\b')
+
+
+def is_antigravity_transcript(path):
+    return path.name == 'transcript.jsonl' and len(path.parents) >= 3 and \
+        path.parent.name == 'logs' and path.parents[1].name == '.system_generated'
+
+
+def agy_arg(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        if value.startswith('"'):
+            return re.sub(r'\\(["\\nt])', lambda m: {'n': '\n', 't': '\t'}.get(m[1], m[1]), value[1:])
+        return value
+
+
+def agy_args(raw):
+    return {k: agy_arg(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
+def agy_user_text(content):
+    if not isinstance(content, str):
+        return ''
+    if m := AGY_REQUEST.search(content):
+        content = m[1]
+    return AGY_META_TAG.sub('', content).strip()
+
+
+def agy_system_message(content):
+    if not isinstance(content, str):
+        return None, ''
+    m = AGY_SYS_BLOCK.search(content)
+    body = re.sub(r'\s*</SYSTEM_MESSAGE>\s*$', '', m[1]).strip() if m else content.strip()
+    if m := AGY_MSG.match(body):
+        return m[1], m[2].strip()
+    return None, body
+
+
+def agy_tool_detail(name, args):
+    if not isinstance(args, dict):
+        return ''
+    get = lambda *ks: next((args[k] for k in ks if isinstance(args.get(k), str) and args[k]), '')
+    if name == 'run_command':
+        d = get('CommandLine', 'toolSummary')
+    elif name in ('read_file', 'edit_file', 'write_file'):
+        d = Path(get('Path') or '?').name
+    elif name == 'ask_question':
+        qs = args.get('questions')
+        d = qs[0].get('question', '') if isinstance(qs, list) and qs and isinstance(qs[0], dict) else ''
+    elif name == 'update_steps':
+        steps = args.get('steps') if isinstance(args.get('steps'), list) else []
+        active = next((s for s in steps if isinstance(s, dict) and s.get('status') == 'in_progress'), None)
+        d = (active or (steps[0] if steps and isinstance(steps[0], dict) else {})).get('title', '')
+    elif name == 'call_mcp_tool':
+        inner = args.get('Arguments') if isinstance(args.get('Arguments'), dict) else {}
+        d = next((str(inner[k]) for k in ('query', 'id', 'url', 'title', 'name', 'path') if inner.get(k)), '') or get('ToolName')
+    elif name == 'schedule':
+        d = get('Prompt', 'CronExpression') or (f"{args['DurationSeconds']}s" if args.get('DurationSeconds') else '')
+    elif name == 'swarm':
+        d = ' '.join(filter(None, (get('action'), get('name'))))
+    else:
+        d = get('Role', 'Name', 'query', 'Prompt', 'Description', 'Action', 'Message', 'Uri', 'Path')
+    return clean(str(d), 70)
+
+
+def git_branch(cwd):
+    if not cwd:
+        return None
+    try:
+        cur = Path(cwd)
+        for _ in range(6):
+            git = cur / '.git'
+            if git.exists():
+                head = git / 'HEAD'
+                if git.is_file():
+                    line = git.read_text().strip()
+                    if line.startswith('gitdir:'):
+                        head = (cur / line[7:].strip()).resolve() / 'HEAD'
+                ref = head.read_text().strip()
+                return ref.removeprefix('ref: refs/heads/') if ref.startswith('ref: refs/heads/') else None
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    except OSError:
+        pass
+    return None
 
 
 def text_of(value, default):
@@ -308,6 +416,8 @@ def project_of(cwd):
     if '/.claude/worktrees/' in cwd:
         repo, wt = cwd.split('/.claude/worktrees/', 1)
         return Path(repo).name + '/' + wt.split('/')[0]
+    if m := AGY_WORKTREE.search(cwd):
+        return clean(m[1].replace('-', ' '), 40)
     return Path(cwd).name or '/'
 
 
@@ -441,6 +551,103 @@ def claude_id(home):
         return None
 
 
+def antigravity_home():
+    if env := os.environ.get('ANTIGRAVITY_HOME'):
+        return Path(env).expanduser().resolve()
+    for name in ('antigravity-cli', 'antigravity', 'antigravity-ide'):
+        if ((path := ANTIGRAVITY / name) / 'antigravity-oauth-token').is_file():
+            return path.resolve()
+    return (ANTIGRAVITY / 'antigravity-cli').resolve()
+
+
+def antigravity_auth(home=None):
+    directory = home or antigravity_home()
+    try:
+        data = json.loads((directory / 'antigravity-oauth-token').read_text())
+        if isinstance(data, dict) and data.get('token'):
+            email = data.get('id_token_email')
+            if isinstance(email, str) and email.strip():
+                return login_key('antigravity', email.strip().lower()), email.strip()
+            return login_key('antigravity', str(directory)), None
+    except (OSError, ValueError, TypeError):
+        pass
+    return None, None
+
+
+def antigravity_id(home=None):
+    return antigravity_auth(home)[0]
+
+
+def parse_agy_usage(stdout, identity, email, now):
+    parsed = json.loads(stdout)
+    cmd = parsed.get('command') if isinstance(parsed, dict) else None
+    data = cmd.get('data') if isinstance(cmd, dict) else None
+    raw_groups = data.get('groups') if isinstance(data, dict) else None
+    groups = [g for g in raw_groups if isinstance(g, dict)] if isinstance(raw_groups, list) else []
+    if not groups:
+        return []
+    def bucket(g, win):
+        buckets = g.get('buckets')
+        return next((b for b in buckets if isinstance(b, dict) and b.get('window') == win), None) if isinstance(buckets, list) else None
+    def pct(b):
+        frac = b.get('remaining_fraction') if isinstance(b, dict) else None
+        if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not math.isfinite(frac):
+            return None
+        return max(0, min(100, round(frac * 100, 1)))
+    short = lambda name: 'Gemini' if 'gemini' in name.lower() else 'Claude & GPT' if 'claude' in name.lower() and 'gpt' in name.lower() else name
+    primary = next((g for g in groups if 'gemini' in str(g.get('name') or '').lower()), groups[0])
+    weekly = bucket(primary, 'weekly')
+    parts = []
+    for g in groups:
+        label = short(str(g.get('name') or 'Models'))
+        w, h5 = bucket(g, 'weekly'), bucket(g, '5h')
+        if w:
+            parts.append({'name': label, 'left': pct(w), 'resets_at': epoch(w.get('reset_time') or '')})
+        if h5 and (g is primary or (pct(h5) is not None and pct(h5) < 100) or h5.get('reset_time')):
+            parts.append({'name': f'{label} (5h)', 'left': pct(h5), 'resets_at': epoch(h5.get('reset_time') or '')})
+    return [{'id': f'antigravity:{identity}', 'loginId': identity, 'name': email or 'Gemini',
+             'account': email or '', 'model': 'Gemini', 'provider': 'antigravity', 'tier': None,
+             'period': 'weekly', 'origins': ['local'], 'left': pct(weekly),
+             'resets_at': epoch((weekly or {}).get('reset_time') or ''), 'resets_left': 0,
+             'parts': parts, 'updatedAt': now, 'error': None}]
+
+
+def agy_cli():
+    return shutil.which('agy') or next((str(p) for p in (
+        Path.home() / '.local/bin/agy', Path('/opt/homebrew/bin/agy'),
+        Path('/usr/local/bin/agy')) if p.is_file() and os.access(p, os.X_OK)), None)
+
+
+def antigravity_quota():
+    global AGY_QUOTA_CACHE
+    identity, email = antigravity_auth()
+    cli = agy_cli() if identity else None
+    if not cli:
+        return []
+    now = time.time()
+    cached_at, cached = AGY_QUOTA_CACHE
+    expired = any(item.get('resets_at') and now >= item['resets_at']
+                  for q in cached for item in (q, *(q.get('parts') or [])))
+    if cached and cached[0].get('loginId') == identity and now - cached_at < AGY_QUOTA_TTL and not expired:
+        return cached
+    try:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith('ANTIGRAVITY_') and k not in ('GEMINI_API_KEY', 'GOOGLE_API_KEY')}
+        proc = subprocess.run([cli, 'usage', '--json'], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f'agy usage exited {proc.returncode}')
+        quotas = parse_agy_usage(proc.stdout, identity, email, now)
+        if quotas:
+            AGY_QUOTA_CACHE = (now, quotas)
+        return quotas
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError) as error:
+        print('Antigravity quota error:', repr(error), file=sys.stderr, flush=True)
+        if cached and cached[0].get('loginId') == identity:
+            return [{**q, 'cached': True, 'stale': True} for q in cached]
+        return []
+
+
 def run_quota(args):
     result = subprocess.run(args, capture_output=True, text=True, timeout=QUOTA_TIMEOUT)
     if result.returncode == 2 and 'unrecognized arguments: --detailed-reset-timing' in result.stderr:
@@ -467,22 +674,24 @@ def account_quotas(listed):
             CODEX_DAEMON_LOGIN = (home, None)
         daemon = None
         if not listed:
-            return []
+            return antigravity_quota()
     if daemon and not listed:
-        return [daemon]
+        return [daemon, *antigravity_quota()]
     config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'codex-quota/accounts.json'
     accounts = json.loads(config.read_text()) if listed and config.exists() else {}
-    claude_accounts = {}
+    claude_accounts, agy_accounts = {}, {}
     if accounts and all(isinstance(v, dict) for v in accounts.values()):
         claude_accounts = accounts.get('claude') or {}
+        agy_accounts = accounts.get('antigravity') or {}
         accounts = accounts.get('codex') or {}
     homes = {name: (config.parent / Path(home).expanduser()).resolve() for name, home in accounts.items()}
-    claude_homes = {name: (config.parent / Path(home).expanduser()).resolve()
+    claude_homes = {name: (config.parent / Path(home).expanduser()).resolve() if home else claude_home()
                     for name, home in claude_accounts.items()}
     active_claude = claude_id(claude_home())
+    active_agy = antigravity_id()
     active = active_codex_id()
     if not listed and not active:
-        return []
+        return antigravity_quota()
     identities = {name: account_id(home) for name, home in homes.items()}
     if not listed:
         name = 'In use'
@@ -490,50 +699,61 @@ def account_quotas(listed):
             name += ' (active)'
         homes[name], identities[name] = active_home(), active
     args = ['token-quota', '--json', '--detailed-reset-timing']
-    if listed:
-        if not homes:
-            args.append('--claude-only')
-        else:
-            args += ['--config', str(config)]
-    else:
-        args.append('--codex-only')
-        # The local login may differ from the accounts configured on the remote host.
-        with tempfile.TemporaryDirectory(prefix='wizard-quota-') as directory:
-            path = Path(directory) / 'accounts.json'
-            path.write_text(json.dumps({name: str(home) for name, home in homes.items()}))
-            args += ['--config', str(path)]
+    try:
+        if listed:
+            if not (homes or claude_accounts or agy_accounts):
+                args.append('--claude-only')
+            else:
+                args += ['--config', str(config)]
             result = run_quota(args)
-    if listed:
-        result = run_quota(args)
+        else:
+            args.append('--codex-only')
+            # The local login may differ from the accounts configured on the remote host.
+            with tempfile.TemporaryDirectory(prefix='wizard-quota-') as directory:
+                path = Path(directory) / 'accounts.json'
+                path.write_text(json.dumps({name: str(home) for name, home in homes.items()}))
+                args += ['--config', str(path)]
+                result = run_quota(args)
+    except FileNotFoundError:
+        if extra := ([daemon] if daemon else []) + antigravity_quota():
+            return extra
+        raise
     if result.returncode not in (0, 1):
         raise RuntimeError(result.stderr.strip() or 'token-quota failed')
     cli_accounts = json.loads(result.stdout)['accounts']
     readings = [{**r, 'id': identities[r['name']] or 'unknown:' + r['name'],
                  'provider': 'codex',
                  'origins': ['local'] if active and identities[r['name']] == active else []}
-                for r in cli_accounts if r.get('provider') != 'claude']
+                for r in cli_accounts if r.get('provider') not in ('claude', 'antigravity')]
     if listed:
         for r in cli_accounts:
-            if r.get('provider') != 'claude':
-                continue
-            label = quota_label(r['name'], 'claude')
-            home = claude_homes.get(re.sub(r'\s+Fable$', '', r['name'])) if claude_homes else claude_home()
-            identity = claude_id(home) if home else None
-            readings.append({**r, 'loginId': identity,
-                             'id': f'claude:{identity}:{label["model"]}' if identity else
-                                   'claude:active' if r['name'] == 'Claude' else 'claude:' + r.get('id', r['name']),
-                             'origins': ['local'] if home == claude_home() or
-                                        (active_claude and identity == active_claude) else []})
+            if r.get('provider') == 'claude':
+                label = quota_label(r['name'], 'claude')
+                home = claude_homes.get(re.sub(r'\s+Fable$', '', r['name'])) if claude_homes else claude_home()
+                identity = claude_id(home) if home else None
+                readings.append({**r, 'loginId': identity,
+                                 'id': f'claude:{identity}:{label["model"]}' if identity else
+                                       'claude:active' if r['name'] == 'Claude' else 'claude:' + r.get('id', r['name']),
+                                 'origins': ['local'] if home == claude_home() or
+                                            (active_claude and identity == active_claude) else []})
+            elif r.get('provider') == 'antigravity':
+                identity = r.get('loginId') or (None if agy_accounts else active_agy)
+                readings.append({**r, 'loginId': identity,
+                                 'id': f'antigravity:{identity}' if identity else 'antigravity:' + r.get('id', r['name']),
+                                 'origins': ['local'] if active_agy and identity == active_agy else []})
     quotas = [{'id': r['id'], **quota_label(r['name'], r['provider']),
              'tier': r.get('planTier'), 'provider': r['provider'],
              'period': 'weekly', 'origins': r['origins'],
              'left': max(0, min(100, 100 - r['weeklyUsedPercent'])) if r['weeklyUsedPercent'] is not None else None,
              'resets_at': r['weeklyResetsAt'], 'reset_detail': r.get('weeklyResetDetail'),
-             'resets_left': r['availableResets'], 'error': r['error'],
+             'resets_left': 0 if r['provider'] == 'antigravity' and r['availableResets'] is None else r['availableResets'], 'error': r['error'],
              'reset_expirations': r.get('resetExpirations'),
-             **{key: r[key] for key in ('loginId', 'updatedAt', 'cached', 'stale', 'retryAt', 'timerPrompt', 'loginExpired') if key in r}}
+             **{key: r[key] for key in ('loginId', 'updatedAt', 'cached', 'stale', 'retryAt', 'timerPrompt', 'loginExpired', 'parts') if key in r}}
             for r in readings]
-    return merge_quotas(quotas, [daemon]) if daemon else quotas
+    has_active_agy = active_agy and any(
+        q['provider'] == 'antigravity' and q.get('loginId') == active_agy and not q.get('error') for q in quotas)
+    extra = ([daemon] if daemon else []) + ([] if has_active_agy else antigravity_quota())
+    return merge_quotas(quotas, extra) if extra else quotas
 
 
 def record_timer_prompts(quotas):
@@ -555,8 +775,12 @@ def merge_quotas(remote, local):
     for q in local:
         if q['id'] in accounts:
             existing = accounts[q['id']]
-            accounts[q['id']] = {**(existing if q.get('error') else q), 'name': existing['name'],
-                                 'origins': list(dict.fromkeys(existing['origins'] + q['origins']))}
+            merged = {**(existing if q.get('error') else q), 'name': existing['name'],
+                      'origins': list(dict.fromkeys(existing['origins'] + q['origins']))}
+            for key in ('timerPrompt', 'reset_detail'):
+                if existing.get(key) and not merged.get(key):
+                    merged[key] = existing[key]
+            accounts[q['id']] = merged
         else:
             accounts[q['id']] = q
     return list(accounts.values())
@@ -611,7 +835,7 @@ def lsof(args):
 
 
 def read_processes():
-    """Load and listening ports of each Claude session's process tree, and processes that outlived their session."""
+    """Load and listening ports of each session's process tree, and processes that outlived their session."""
     sessions = []
     for path in (claude_home() / 'sessions').glob('*.json'):
         try:
@@ -627,6 +851,26 @@ def read_processes():
             procs[int(parts[0])] = (int(parts[1]), float(parts[2]), int(parts[3]) * 1024, parts[4])
             kids[int(parts[1])].append(int(parts[0]))
     owners = {s['sessionId']: (s['pid'], project_of(s.get('cwd'))) for s in sessions if s['pid'] in procs}
+    agy_cwds = {}
+    agy_pids = [pid for pid, (_, _, _, cmd) in procs.items() if Path(cmd.split()[0]).name == 'agy']
+    if agy_pids:
+        pid_cwd, pid_locks, pid, fd = {}, defaultdict(list), None, None
+        for line in lsof(['-w', '-a', '-p', ','.join(map(str, agy_pids)), '-F', 'pfn']):
+            if line[:1] == 'p' and line[1:].isdigit():
+                pid, fd = int(line[1:]), None
+            elif line[:1] == 'f':
+                fd = line[1:]
+            elif line[:1] == 'n' and pid is not None:
+                val = line[1:]
+                if fd == 'cwd':
+                    pid_cwd[pid] = val
+                elif '/presence/' in val and val.endswith('.lock') and UUID_RE.fullmatch(cid := Path(val).stem):
+                    pid_locks[pid].append((val, cid))
+        for pid, locks in pid_locks.items():
+            _, cid = max(locks, key=lambda item: (stat_key(Path(item[0])) or (0, 0, 0, 0))[2]) if len(locks) > 1 else locks[0]
+            if cwd := pid_cwd.get(pid):
+                agy_cwds[cid] = cwd
+            owners.setdefault(cid, (pid, project_of(cwd)))
     ports, pid = defaultdict(set), None
     for line in lsof(['-iTCP', '-sTCP:LISTEN', '-F', 'pn']):
         if line[:1] == 'p':
@@ -646,7 +890,7 @@ def read_processes():
         del LINEAGE[p]  # exited, or the pid now belongs to someone else
     strays = [{'pid': p, 'cmd': clean(cmd, 80), 'cpu': procs[p][1], 'rss': procs[p][2], 'project': project}
               for p, (sid, cmd, project) in LINEAGE.items() if sid not in owners]
-    return sessions, loads, strays
+    return sessions, loads, strays, agy_cwds
 
 
 CI_FAILED = {'FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'}
@@ -671,13 +915,19 @@ class FileState:
     def __init__(self, path):
         self.path, self.offset, self.rem, self.skip_first = path, 0, b'', False
         self.ino, self.mtime, self.retailed = 0, 0.0, 0.0
-        self.engine = 'codex' if path.name.startswith('rollout-') else 'claude'
         self.oneshot = False  # fire-and-forget runs finish instead of awaiting counsel
-        sub = path.parent.name == 'subagents'
-        self.kind = 'sub' if sub else 'main'
-        self.parent = path.parent.parent.name if sub else None
-        self.id = '-'.join(path.stem.split('-')[6:]) or path.stem if self.engine == 'codex' else path.stem
-        self.sid = self.parent or self.id  # session whose hook events apply
+        if is_antigravity_transcript(path):
+            self.engine, self.kind, self.parent = 'antigravity', 'main', None
+            self.id = self.sid = path.parents[2].name
+            self.app_dir = path.parents[4] if len(path.parents) >= 5 else None
+        else:
+            self.engine = 'codex' if path.name.startswith('rollout-') else 'claude'
+            sub = path.parent.name == 'subagents'
+            self.kind = 'sub' if sub else 'main'
+            self.parent = path.parent.parent.name if sub else None
+            self.id = '-'.join(path.stem.split('-')[6:]) or path.stem if self.engine == 'codex' else path.stem
+            self.sid = self.parent or self.id  # session whose hook events apply
+            self.app_dir = None
         self.cwd = self.branch = self.model = self.title = self.quest = None
         self.custom_title = None
         self.naming = False
@@ -695,15 +945,23 @@ class FileState:
         self.compactions = self.turns = self.fed = 0  # fed: file position up to which lines were read once
         self.replies = [0, 0]  # agent replies and their total length
         self.forked_at = self.own_from = None
+        self.pending_tools, self.spawned_roles = {}, {}
+        self.agy_status, self.agy_bg = None, False
+        self.agy_killed = self.agy_not_fully_idle = False
         self.fresh, self.banded = True, (None, None)
 
     def feed(self, d, fresh=True):
         """Read one transcript line; `fresh` is false when a re-read tail replays it, so tallies skip it."""
-        ts, order = epoch(d.get('timestamp') or ''), d.get('ordinal')
+        ts, order = epoch(d.get('timestamp') or d.get('created_at') or ''), d.get('ordinal')
         if self.forked_at and (order < self.own_from if isinstance(order, int) and self.own_from else ts and ts < self.forked_at + 1):
             return  # a forked subagent's rollout opens with its parent's history, stamped at the fork
         self.fresh = fresh
-        (self.feed_codex if self.engine == 'codex' else self.feed_claude)(d, ts)
+        if self.engine == 'codex':
+            self.feed_codex(d, ts)
+        elif self.engine == 'antigravity':
+            self.feed_antigravity(d, ts)
+        else:
+            self.feed_claude(d, ts)
 
     def feed_claude(self, d, ts):
         t, m = d.get('type'), d.get('message') or {}
@@ -915,6 +1173,119 @@ class FileState:
             self._beat('human', ts)
         self._mark('user_text', ts)
 
+    def _set_agy_tool(self, raw_name, args, record=False):
+        self.tool = f"mcp__{args['ServerName']}__{args['ToolName']}" if raw_name == 'call_mcp_tool' and \
+            isinstance(args.get('ServerName'), str) and isinstance(args.get('ToolName'), str) else raw_name
+        self.detail = agy_tool_detail(raw_name, args)
+        cmd = args.get('CommandLine') if raw_name == 'run_command' and isinstance(args.get('CommandLine'), str) else None
+        if record:
+            self._shell([cmd] if cmd else [])
+            if raw_name in ('edit_file', 'write_file'):
+                self._touch(args.get('Path'), self._ts)
+            elif raw_name == 'read_file' and isinstance(args.get('Path'), str) and '/pr-watch/SKILL.md' in args['Path']:
+                self.skill = 'pr-watch'
+            elif raw_name == 'schedule' and 'pr-watch' in str(args.get('Prompt') or '').lower():
+                self.skill = 'pr-watch'
+            elif raw_name == 'send_message':
+                self._send(args.get('Recipient'), 'antigravity', args.get('Message'), self._ts)
+            elif raw_name == 'invoke_subagent':
+                self._feat('spawn')
+            self._mark('tool_use', self._ts)
+        else:
+            self.act = shell_act(cmd) if cmd else None
+
+    def feed_antigravity(self, d, ts):
+        t, self._ts = d.get('type'), ts
+        if t == 'USER_INPUT':
+            self.pending_tools.clear()
+            self.agy_bg, self.skill = False, None
+            if real := agy_user_text(d.get('content') or ''):
+                if self.kind == 'main' or not self.quest:
+                    self.quest = clean(real)
+                if self._say('user', real, ts):
+                    self._beat('human', ts)
+                self._mark('user_text', ts)
+        elif t == 'PLANNER_RESPONSE':
+            self.pending_tools.clear()
+            if raw_model := text_of(d.get('model'), None):
+                if m := AGY_MODEL_EFFORT.match(raw_model):
+                    self.model, self.effort = m[1], m[2]
+                else:
+                    self.model = raw_model
+            inp, cached = d.get('input_tokens') or 0, d.get('cache_read_tokens') or 0
+            if used := inp + cached:
+                self.ctx = [used, ANTIGRAVITY_WINDOW]
+                self._tally(cached, used)
+            if d.get('status') == 'ERROR':
+                if AGY_LIMIT.search(str(d.get('error') or '')):
+                    self._feat('limit')
+                self._mark('interrupted', ts)
+                return
+            tcs = [tc for tc in d.get('tool_calls') or [] if isinstance(tc, dict)]
+            if tcs:
+                step_idx = d.get('step_index')
+                calls = [(tc.get('name') or '?', agy_args(tc.get('args'))) for tc in tcs]
+                self.pending_tools = {(step_idx + 1 + i if isinstance(step_idx, int) else -(i + 1)): pair
+                                      for i, pair in enumerate(calls)}
+                for raw_name, args in calls:
+                    self._set_agy_tool(raw_name, args, record=True)
+            elif content := (d.get('content') or '').strip():
+                self._say('agent', content, ts)
+                self._mark('assistant_text', ts)
+                self._beat('turn_pending' if self.agy_bg else 'turn_end', ts)
+                self.agy_bg = False
+            elif d.get('thinking'):
+                self._mark('thinking', ts)
+        elif t == 'GENERIC':
+            step_idx = d.get('step_index')
+            if isinstance(step_idx, int) and step_idx in self.pending_tools:
+                tname, targs = self.pending_tools.pop(step_idx)
+            elif self.pending_tools:
+                tname, targs = self.pending_tools.pop(next(iter(self.pending_tools)))
+            else:
+                tname, targs = self.tool, {}
+            content = str(d.get('content') or '')
+            if d.get('status') == 'RUNNING':
+                self.agy_bg = True
+            if tname == 'run_command' and AGY_PR_CMD.search(str(targs.get('CommandLine') or '')):
+                self._pr(content)
+            elif tname == 'invoke_subagent' and (m := AGY_SUBAGENT_ID.search(content)) and isinstance(targs.get('Role'), str):
+                self.spawned_roles[m[1]] = clean(targs['Role'], 90)
+            elif tname == 'ask_question':
+                if ans := '\n'.join(AGY_ANSWER.findall(content)):
+                    self._say('user', ans, ts)
+            if self.pending_tools:
+                self._set_agy_tool(*next(iter(self.pending_tools.values())))
+                if ts:
+                    self.last_ts = ts
+            else:
+                self._mark('tool_result', ts)
+        elif t == 'SYSTEM_MESSAGE':
+            sender, body = agy_system_message(d.get('content') or '')
+            if sender and UUID_RE.fullmatch(sender):
+                if d.get('step_index') == 0:
+                    self.kind, self.parent = 'sub', self.parent or sender
+                    if body:
+                        self.quest = self.quest or clean(body)
+                        self.title = self.title or subagent_title(body)
+                        self._say('user', body, ts)
+                else:
+                    self._receive(sender, body, ts)
+                self._mark('user_text', ts)
+            elif sender == 'system' and body.startswith('[Notice] All your subagents and background tasks have been stopped'):
+                self.pending_tools.clear()
+                self._mark('interrupted', ts)
+            elif body:
+                self._mark('tool_result', ts)
+        elif t == 'CHECKPOINT':
+            pre = (d.get('input_tokens') or 0) + (d.get('cache_read_tokens') or 0)
+            self._compacted(ts, pre or None, None)
+        elif t == 'ERROR_MESSAGE':
+            self.pending_tools.clear()
+            if AGY_LIMIT.search(str(d.get('error') or d.get('content') or '')):
+                self._feat('limit')
+            self._mark('interrupted', ts)
+
     def _shell(self, cmds):
         acts = [shell_act(cmd) for cmd in cmds]
         self.act = max(filter(None, acts), key=ACT_RANK.index, default=None)
@@ -1029,6 +1400,16 @@ class FileState:
                 st = 'done' if self.kind == 'sub' or self.oneshot else ('responding' if age < RESPONDING_SEC else 'waiting')
             if st == 'thinking' and live > 300:  # interrupted/killed mid-turn; nobody ponders that long
                 st = 'done' if self.kind == 'sub' or self.oneshot else 'waiting'
+            if self.engine == 'antigravity':
+                if self.agy_killed:
+                    if st in ('working', 'thinking'):
+                        st = 'done' if self.kind == 'sub' or self.oneshot else 'waiting'
+                elif 'WAITING' in (self.agy_status or ''):
+                    st = 'attention'
+                elif self.agy_not_fully_idle and st in ('waiting', 'responding', 'done'):
+                    st = 'working'
+                elif self.agy_status == 'CASCADE_RUN_STATUS_IDLE' and not self.agy_not_fully_idle and st == 'thinking' and live > 15:
+                    st = 'done' if self.kind == 'sub' or self.oneshot else 'waiting'
             ov = OVERRIDES.get(self.sid)
             if ov and ov['ts'] > self.last_ts and self.kind == 'main':
                 if ov['event'] == 'Notification' and st in ('working', 'thinking'):
@@ -1093,6 +1474,7 @@ def retail(fs, size):
     # preceding byte was a newline, so lines on the boundary are never lost.
     fs.offset = max(0, size - TAIL_BYTES - 1)
     fs.rem, fs.skip_first = b'', fs.offset > 0
+    fs.pending_tools.clear()
 
 
 def restore_claude_title(fs):
@@ -1239,11 +1621,90 @@ def transcript_entries(root, parts, cutoff):
         pass
 
 
+def stat_key(path):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def antigravity_meta(app_dir):
+    db_path = app_dir / 'conversation_summaries.db'
+    key = (stat_key(db_path), stat_key(app_dir / 'conversation_summaries.db-wal'))
+    if not key[0]:
+        AGY_META.pop(app_dir, None)
+        return {}
+    cached = AGY_META.get(app_dir)
+    if cached and cached[0] == key:
+        return cached[1]
+    rows = {}
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+            query = ('SELECT conversation_id, title, workspace_uris, status, parent_conversation_id, '
+                     'agent_name, not_fully_idle, killed FROM conversation_summaries')
+            for cid, title, uris, status, parent, agent_name, not_idle, killed in db.execute(query):
+                if not isinstance(cid, str) or not cid:
+                    continue
+                cwd = None
+                if isinstance(uris, str) and uris:
+                    try:
+                        parsed = json.loads(uris)
+                        if isinstance(parsed, list):
+                            cwd = next((unquote(urlsplit(u).path) for u in parsed if isinstance(u, str) and u.startswith('file://')), None)
+                    except (ValueError, TypeError):
+                        pass
+                rows[cid] = {'title': clean(title, 90) or None if isinstance(title, str) else None,
+                             'cwd': cwd, 'status': status or None,
+                             'parent': parent or None, 'agent_name': agent_name or None,
+                             'not_fully_idle': bool(not_idle), 'killed': bool(killed)}
+    except (OSError, sqlite3.Error):
+        return cached[1] if cached else {}
+    AGY_META[app_dir] = (key, rows)
+    return rows
+
+
+def antigravity_history(app_dir):
+    path = app_dir / 'history.jsonl'
+    key = stat_key(path)
+    if not key:
+        AGY_HISTORY.pop(app_dir, None)
+        return {}
+    cached = AGY_HISTORY.get(app_dir)
+    if cached and cached[0] == key:
+        return cached[1]
+    cwds = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and isinstance(entry.get('conversationId'), str) and isinstance(entry.get('workspace'), str):
+                    cwds[entry['conversationId']] = entry['workspace']
+    except OSError:
+        return cached[1] if cached else {}
+    AGY_HISTORY[app_dir] = (key, cwds)
+    return cwds
+
+
+def antigravity_annotation_title(app_dir, cid):
+    try:
+        if m := AGY_PBTXT_TITLE.search((app_dir / 'annotations' / f'{cid}.pbtxt').read_text()):
+            return clean(js_string(m[1]), 90) or None
+    except OSError:
+        pass
+    return None
+
+
 def scan_once(now):
     titles = codex_titles()
+    agy_metas, agy_hists, agy_logins = {}, {}, {}
     seen = set()
     patterns = [(PROJECTS, ('*', '*.jsonl')), (PROJECTS, ('*', '*', 'subagents', '*.jsonl')),
-                (CODEX, ('*', '*', '*', 'rollout-*.jsonl'))]
+                (CODEX, ('*', '*', '*', 'rollout-*.jsonl')),
+                (ANTIGRAVITY, ('antigravity*', 'brain', '*', '.system_generated', 'logs', 'transcript.jsonl'))]
     for path, st in (entry for root, parts in patterns for entry in transcript_entries(root, parts, now - FRESH_SEC)):
         f = Path(path)
         seen.add(f)
@@ -1254,10 +1715,10 @@ def scan_once(now):
             retail(fs, st.st_size)
             if fs.engine == 'claude' and fs.offset:
                 restore_claude_title(fs)
-            if fs.engine == 'codex' and fs.offset:  # session_meta is line 1; don't lose it to tailing
+            if fs.engine in ('codex', 'antigravity') and fs.offset:  # line 1 carries session_meta / step 0
                 try:
                     with open(f, 'rb') as fh:
-                        fs.feed(json.loads(fh.readline()))
+                        fs.feed(json.loads(fh.readline()), fs.engine == 'codex')
                 except Exception:
                     pass
         elif st.st_ino != fs.ino or st.st_size < fs.offset:  # replaced or truncated
@@ -1265,6 +1726,22 @@ def scan_once(now):
             retail(fs, st.st_size)
         elif fs.offset and st.st_size == fs.offset and st.st_mtime > fs.mtime:  # same-size in-place rewrite
             retail(fs, st.st_size)
+        if fs.engine == 'antigravity' and fs.app_dir:
+            if fs.app_dir not in agy_metas:
+                agy_metas[fs.app_dir] = antigravity_meta(fs.app_dir)
+                agy_hists[fs.app_dir] = antigravity_history(fs.app_dir)
+                agy_logins[fs.app_dir] = antigravity_id(fs.app_dir)
+            meta = agy_metas[fs.app_dir].get(fs.id) or {}
+            fs.custom_title = meta.get('title') or antigravity_annotation_title(fs.app_dir, fs.id)
+            fs.cwd = meta.get('cwd') or agy_hists[fs.app_dir].get(fs.id) or AGY_CWDS.get(fs.id) or fs.cwd
+            if meta.get('parent'):
+                fs.kind, fs.parent = 'sub', meta['parent']
+            fs.agent_name = meta.get('agent_name') or fs.agent_name
+            fs.agy_status = meta.get('status')
+            fs.agy_killed, fs.agy_not_fully_idle = bool(meta.get('killed')), bool(meta.get('not_fully_idle'))
+            fs.login = agy_logins[fs.app_dir] or fs.login
+            if fs.cwd:
+                fs.branch = git_branch(fs.cwd) or fs.branch
         fs.mtime = st.st_mtime
         if st.st_size > fs.offset:
             try:
@@ -1332,12 +1809,14 @@ class Demo:
     def spawn(self, now, parent=None):
         self.n, r = self.n + 1, self.rng
         origin = self.ags[parent]['origin'] if parent else 'remote' if self.n % 3 == 0 else 'local'
+        roll = self.rng.random()
+        engine = self.ags[parent]['engine'] if parent else ('codex' if roll < .18 else 'antigravity' if roll < .36 else 'claude')
         self.ags[f'demo-{self.n}'] = {
             'id': f'demo-{self.n}', 'kind': 'sub' if parent else 'main', 'parent': parent,
-            'engine': 'codex' if not parent and self.rng.random() < .18 else 'claude',
+            'engine': engine,
             'origin': origin, 'host': 'mage-tower' if origin == 'remote' else None,
             'project': self.rng.choice(self.PROJ), 'branch': None, 'title': None,
-            'quest': self.rng.choice(self.QUESTS), 'model': 'claude-fable-5', 'status': 'thinking',
+            'quest': self.rng.choice(self.QUESTS), 'model': 'gemini-4-neon' if engine == 'antigravity' else 'claude-fable-5', 'status': 'thinking',
             'tool': None, 'detail': None, 'msg': None, 'since': now, 'last': now, 'started': now,
             'history': [{'ts': now, 'kind': 'user_text', 'tool': None, 'text': 'Received a new quest'}],
             'chat': [{'ts': now - 90, 'role': 'user', 'text': self.rng.choice(self.QUESTS) + ', please.'},
@@ -1412,7 +1891,7 @@ class Demo:
         days = [{'date': time.strftime('%Y-%m-%d', time.localtime(now - i * 86400)), 'busy': r.uniform(4, 30) * 3600,
                  'turns': r.randint(20, 160), 'prompts': r.randint(15, 120), 'sessions': r.randint(3, 20),
                  'lat': [r.randint(0, 9) for _ in range(len(LAT_EDGES) + 1)]} for i in range(10)]
-        library = [book({'id': f'demo-book-{i}', 'engine': 'codex' if i % 4 == 0 else 'claude', 'title': q,
+        library = [book({'id': f'demo-book-{i}', 'engine': 'codex' if i % 4 == 0 else 'antigravity' if i % 4 == 1 else 'claude', 'title': q,
                          'quest': q + ', please.', 'project': self.PROJ[i % len(self.PROJ)], 'cwd': '/src/tower',
                          'started': now - (i + 2) * 5400, 'last': now - (i + 1) * 5400, 'turns': 3 + i,
                          'prs': [{'repo': 'arcana/tower', 'number': 3900 + i, 'ci': {'state': 'merged'}}] if i % 3 == 0 else [],
@@ -1447,6 +1926,14 @@ def link_agents(ags, states, now):
     for fs, a in zip(states, ags):
         if fs.engine == 'codex' and fs.kind == 'sub' and fs.agent_path:  # the task itself is encrypted
             a['title'] = a['title'] or fs.agent_path.rsplit('/', 1)[-1].replace('_', ' ')
+        elif fs.engine == 'antigravity' and fs.kind == 'sub':
+            parent = by_id.get(fs.parent)
+            role = parent.spawned_roles.get(fs.id) if parent else None
+            if not role and fs.cwd and (m := AGY_WORKTREE.search(fs.cwd)):
+                role = clean(m[1].replace('-', ' '), 90)
+            a['title'] = fs.custom_title or role or a['title'] or fs.agent_name
+            if parent and parent.cwd and (not fs.cwd or AGY_WORKTREE.search(fs.cwd)):
+                a['project'] = project_of(parent.cwd)
         a['missives'] = [{**m, 'to': resolve(fs, m['to'], m['via'])} for m in fs.missives if now - m['ts'] < MISSIVE_SEC]
         # Messages from agents in view are drawn from the sender's side; keep the rest (the tower, strangers).
         a['inbox'] = [{**m, 'from': sender} for m in fs.inbox
@@ -1480,7 +1967,7 @@ def remote_snapshot(host, payload):
     return {'agents': remote_agents(host, payload),
             'quotas': [{**q, 'id': 'remote:' + q['id'] if q['id'].startswith('unknown:') else q['id'],
                         'origins': ['remote'] if q.get('origins') else []} for q in payload.get('quotas') or []
-                       if isinstance(q, dict) and q.get('provider') in ('codex', 'claude')],
+                       if isinstance(q, dict) and q.get('provider') in ('codex', 'claude', 'antigravity')],
             'resources': {**((payload.get('resources') or {}).get('local') or {}), 'host': host},
             'orphans': [{**o, 'host': host} for o in payload.get('orphans') or [] if isinstance(o, dict)],
             'chronicle': payload.get('chronicle') or {}}
@@ -1539,7 +2026,7 @@ def stream_snapshots(out):
 
 def state_payload(demo):
     now = time.time()
-    logins = {} if demo else {'codex': active_codex_id(), 'claude': claude_id(claude_home())}
+    logins = {} if demo else {'codex': active_codex_id(), 'claude': claude_id(claude_home()), 'antigravity': antigravity_id()}
     with LOCK:
         if demo:
             ags = demo.payload(now)
@@ -1557,7 +2044,13 @@ def state_payload(demo):
                     'period': 'weekly', 'left': 100, 'resets_at': now + 7 * 86400, 'resets_left': 0},
                    {'id': 'claude:demo-login:Claude', 'name': 'Arcana', 'account': 'Arcana', 'model': 'Claude',
                     'provider': 'claude', 'loginId': 'demo-login', 'origins': ['local', 'remote'], 'tier': 20,
-                    'period': 'weekly', 'left': 63, 'resets_at': now + 2.2 * 86400, 'resets_left': 0}]
+                    'period': 'weekly', 'left': 63, 'resets_at': now + 2.2 * 86400, 'resets_left': 0},
+                   {'id': 'antigravity:demo-login', 'name': 'Starlight', 'account': 'Starlight', 'model': 'Gemini',
+                    'provider': 'antigravity', 'loginId': 'demo-login', 'origins': ['local'],
+                    'period': 'weekly', 'left': 47, 'resets_at': now + 4.4 * 86400, 'resets_left': 0,
+                    'parts': [{'name': 'Gemini', 'left': 47, 'resets_at': now + 4.4 * 86400},
+                              {'name': 'Gemini (5h)', 'left': 68, 'resets_at': now + 3600},
+                              {'name': 'Claude & GPT', 'left': 100, 'resets_at': None}]}]
                   if demo else merge_quotas([q for remote in REMOTES.values() for q in remote['quotas']], LOCAL_QUOTAS or []))
         if not demo:
             quotas = [{**q, 'origins': [origin for origin in q['origins'] if origin != 'local'] +
@@ -1640,8 +2133,8 @@ def fold_chronicle(saved, timelines, now):
 def book(a):
     final = next((c['text'] for c in reversed(a.get('chat') or []) if c.get('role') == 'agent'), '')
     sid = a['id'].split(':', 1)[1] if a.get('host') else a['id']
-    resume = (f"cd {shlex.quote(a['cwd'])} && " if a.get('cwd') else '') + \
-        f"{'codex resume' if a.get('engine') == 'codex' else 'claude --resume'} {sid}"
+    cmd = {'codex': 'codex resume', 'antigravity': 'agy --resume'}.get(a.get('engine'), 'claude --resume')
+    resume = (f"cd {shlex.quote(a['cwd'])} && " if a.get('cwd') else '') + f'{cmd} {sid}'
     return {'id': a['id'], 'engine': a.get('engine'), 'host': a.get('host'), 'title': a.get('title') or a.get('quest'),
             'quest': a.get('quest'), 'project': a.get('project'), 'branch': a.get('branch'), 'started': a.get('started'),
             'ended': a.get('last'), 'final': snip(final, 400), 'prs': a.get('prs') or [], 'turns': a.get('turns') or 0,
@@ -1832,10 +2325,10 @@ def scan_local():
 
 
 def sample_processes():
-    global CLAUDE_SESSIONS, PROCS, ORPHANS
-    sessions, loads, strays = read_processes()
+    global CLAUDE_SESSIONS, PROCS, ORPHANS, AGY_CWDS
+    sessions, loads, strays, agy_cwds = read_processes()
     with LOCK:
-        CLAUDE_SESSIONS, PROCS, ORPHANS = sessions, loads, strays
+        CLAUDE_SESSIONS, PROCS, ORPHANS, AGY_CWDS = sessions, loads, strays, agy_cwds
 
 
 def sample_ci():

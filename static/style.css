@@ -151,6 +151,7 @@ main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 304px; min-
 }
 .chip.alt { color: var(--purple); }
 .chip.cdx { color: #f0a83c; border-color: #6b4a26; }
+.chip.agy { color: #6ae4d8; border-color: #296b66; }
 a.chip { text-decoration: none; flex: 0 0 auto; }
 a.chip:hover { background: var(--panel2); }
 .chip.pr { color: var(--blue); } .chip.ci-passing { color: var(--green); border-color: #2f6b3e; }

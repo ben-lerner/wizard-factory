@@ -12,8 +12,10 @@ import argparse
 import atexit
 import base64
 import bisect
+import calendar
 import ctypes
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -425,15 +427,38 @@ def active_home():
     return Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser().resolve()
 
 
+def codex_claims(home):
+    tokens = json.loads((home / 'auth.json').read_text()).get('tokens') or {}
+    token = tokens['id_token'].split('.')[1]
+    return tokens, json.loads(base64.urlsafe_b64decode(token + '=' * (-len(token) % 4)))
+
+
 def account_id(home):
     try:
-        tokens = json.loads((home / 'auth.json').read_text()).get('tokens') or {}
-        token = tokens['id_token'].split('.')[1]
-        claims = json.loads(base64.urlsafe_b64decode(token + '=' * (-len(token) % 4)))
+        tokens, claims = codex_claims(home)
         identity = [tokens['account_id'],
                     (claims.get('https://api.openai.com/auth') or {}).get('chatgpt_user_id') or claims['sub']]
         return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def next_renewal(anchor, now):
+    """Return the first monthly anniversary of an ISO billing date after now, billing short months on their last day."""
+    start = datetime.fromisoformat(anchor.replace('Z', '+00:00'))
+    for months in itertools.count(start.month - 1):
+        year, month = start.year + months // 12, months % 12 + 1
+        renewal = start.replace(year=year, month=month, day=min(start.day, calendar.monthrange(year, month)[1]))
+        if (stamp := renewal.timestamp()) > now:
+            return stamp
+
+
+def codex_renewal(home):
+    """Read the paid-through date from the login's ID token; a stale claim rolls forward monthly."""
+    try:
+        until = codex_claims(home)[1]['https://api.openai.com/auth']['chatgpt_subscription_active_until']
+        return next_renewal(until, time.time())
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return None
 
 
@@ -524,6 +549,7 @@ def daemon_quota():
             'tier': {'pro': 20, 'prolite': 10}.get(bucket.get('planType')),
             'period': 'weekly', 'left': max(0, min(100, 100 - weekly['usedPercent'])) if weekly else None,
             'resets_at': weekly.get('resetsAt'), 'resets_left': resets.get('availableCount'),
+            'renews_at': codex_renewal(active_home()),
             'reset_expirations': [c.get('expiresAt') for c in resets['credits'] if c['status'] == 'available']
                                  if resets.get('credits') is not None else None,
             'updatedAt': time.time(), 'error': None}
@@ -747,7 +773,7 @@ def account_quotas(listed):
              'left': max(0, min(100, 100 - r['weeklyUsedPercent'])) if r['weeklyUsedPercent'] is not None else None,
              'resets_at': r['weeklyResetsAt'], 'reset_detail': r.get('weeklyResetDetail'),
              'resets_left': 0 if r['provider'] == 'antigravity' and r['availableResets'] is None else r['availableResets'], 'error': r['error'],
-             'reset_expirations': r.get('resetExpirations'),
+             'reset_expirations': r.get('resetExpirations'), 'renews_at': r.get('renewsAt'),
              **{key: r[key] for key in ('loginId', 'updatedAt', 'cached', 'stale', 'retryAt', 'timerPrompt', 'loginExpired', 'parts') if key in r}}
             for r in readings]
     has_active_agy = active_agy and any(
@@ -777,7 +803,7 @@ def merge_quotas(remote, local):
             existing = accounts[q['id']]
             merged = {**(existing if q.get('error') else q), 'name': existing['name'],
                       'origins': list(dict.fromkeys(existing['origins'] + q['origins']))}
-            for key in ('timerPrompt', 'reset_detail'):
+            for key in ('timerPrompt', 'reset_detail', 'renews_at'):
                 if existing.get(key) and not merged.get(key):
                     merged[key] = existing[key]
             accounts[q['id']] = merged
@@ -2037,14 +2063,16 @@ def state_payload(demo):
             ags = [{**a, 'prs': [{**pr, 'ci': PR_STATES.get(f"{pr.get('repo')}#{pr.get('number')}")}
                                  for pr in a.get('prs') or [] if isinstance(pr, dict)]} for a in ags]
         quotas = ([{'id': 'demo-local', 'name': 'Espresso', 'provider': 'codex', 'origins': ['local'],
-                    'period': 'weekly', 'left': 81, 'resets_at': now + 5.1 * 86400, 'resets_left': 2},
+                    'period': 'weekly', 'left': 81, 'resets_at': now + 5.1 * 86400, 'resets_left': 2,
+                    'renews_at': now + 12.4 * 86400},
                    {'id': 'demo-remote', 'name': 'Mirasume', 'provider': 'codex', 'origins': ['remote'],
                     'period': 'weekly', 'left': 54, 'resets_at': now + 3.3 * 86400, 'resets_left': 1},
                    {'id': 'demo-spare', 'name': 'Caffeinated', 'provider': 'codex', 'origins': [],
                     'period': 'weekly', 'left': 100, 'resets_at': now + 7 * 86400, 'resets_left': 0},
                    {'id': 'claude:demo-login:Claude', 'name': 'Arcana', 'account': 'Arcana', 'model': 'Claude',
                     'provider': 'claude', 'loginId': 'demo-login', 'origins': ['local', 'remote'], 'tier': 20,
-                    'period': 'weekly', 'left': 63, 'resets_at': now + 2.2 * 86400, 'resets_left': 0},
+                    'period': 'weekly', 'left': 63, 'resets_at': now + 2.2 * 86400, 'resets_left': 0,
+                    'renews_at': now + 23.6 * 86400},
                    {'id': 'antigravity:demo-login', 'name': 'Starlight', 'account': 'Starlight', 'model': 'Gemini',
                     'provider': 'antigravity', 'loginId': 'demo-login', 'origins': ['local'],
                     'period': 'weekly', 'left': 47, 'resets_at': now + 4.4 * 86400, 'resets_left': 0,

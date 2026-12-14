@@ -459,7 +459,7 @@ class QuotaTest(unittest.TestCase):
         names = names.get('codex', {}) if 'codex' in names else names
         accounts = [dict(name=name, provider='codex', weeklyUsedPercent=25,
                          weeklyResetsAt=123, weeklyResetDetail='2 Minutes', availableResets=2,
-                         resetExpirations=[456, None], error=None)
+                         resetExpirations=[456, None], renewsAt=789, error=None)
                     for name in names]
         if '--codex-only' not in args:
             accounts.append(dict(name='Claude', provider='claude', weeklyUsedPercent=35,
@@ -507,6 +507,9 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(server.account_id(self.a), server.login_key('a', 'user-a'))
 
     def test_daemon_websocket_reads_account_and_weekly_usage(self):
+        claims = base64.urlsafe_b64encode(json.dumps({'sub': 'a', 'https://api.openai.com/auth': {
+            'chatgpt_subscription_active_until': '2026-10-19T19:33:21+00:00'}}).encode()).decode()
+        (self.a / 'auth.json').write_text(json.dumps({'tokens': {'account_id': 'a', 'id_token': f'x.{claims}.x'}}))
         path = self.a / 'app-server-control/app-server-control.sock'
         path.parent.mkdir()
         path.touch()
@@ -529,10 +532,11 @@ class QuotaTest(unittest.TestCase):
         sock = MagicMock()
         sock.__enter__.return_value = sock
         sock.recv.side_effect = recv
-        with patch.object(server.socket, 'socket', return_value=sock), patch.object(server.os, 'urandom', side_effect=lambda n: b'x' * n):
+        with patch.object(server.socket, 'socket', return_value=sock), patch.object(server.os, 'urandom', side_effect=lambda n: b'x' * n), \
+             patch.object(server.time, 'time', return_value=server.epoch('2026-12-14T00:00:00Z')):
             quota = server.daemon_quota()
-        self.assertEqual((quota['id'], quota['left'], quota['resets_at'], quota['reset_expirations']),
-                         (server.login_key('a', 'user-a'), 0, 123, [456]))
+        self.assertEqual((quota['id'], quota['left'], quota['resets_at'], quota['reset_expirations'], quota['renews_at']),
+                         (server.login_key('a', 'user-a'), 0, 123, [456], server.epoch('2026-12-19T19:33:21Z')))
         self.assertTrue(any(call.args[0][0] == 0x8a for call in sock.sendall.call_args_list))
 
     def test_listed_accounts_use_installed_cli_and_include_claude(self):
@@ -543,6 +547,7 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual([(q['name'], q['origins'], q['left']) for q in quotas],
                          [('Listed', ['local'], 75), ('Claude', ['local'], 65)])
         self.assertEqual([q['resets_left'] for q in quotas], [2, None])
+        self.assertEqual([q['renews_at'] for q in quotas], [789, None])
         self.assertEqual(quotas[1]['id'], 'claude:active')
         self.assertEqual(quotas[0]['reset_detail'], '2 Minutes')
         self.assertEqual(quotas[0]['reset_expirations'], [456, None])
@@ -674,10 +679,19 @@ class QuotaTest(unittest.TestCase):
 
     def test_local_and_remote_account_merge_keeps_name_and_both_origins(self):
         remote = [{'id': 'a', 'name': 'Listed', 'origins': ['remote'], 'left': None, 'error': 'unavailable'}]
-        local = [{'id': 'a', 'name': 'In use', 'origins': ['local'], 'left': 75, 'error': None}]
+        remote[0]['renews_at'] = 789
+        local = [{'id': 'a', 'name': 'In use', 'origins': ['local'], 'left': 75, 'error': None, 'renews_at': None}]
         quotas = server.merge_quotas(remote, local)
-        self.assertEqual((quotas[0]['name'], quotas[0]['origins'], quotas[0]['left']),
-                         ('Listed', ['remote', 'local'], 75))
+        self.assertEqual((quotas[0]['name'], quotas[0]['origins'], quotas[0]['left'], quotas[0]['renews_at']),
+                         ('Listed', ['remote', 'local'], 75, 789))
+
+    def test_renewal_rolls_monthly_and_bills_short_months_on_their_last_day(self):
+        for anchor, now, expected in (('2026-01-31T00:00:00Z', '2026-02-01T00:00:00Z', '2026-02-28T00:00:00Z'),
+                                      ('2026-01-31T00:00:00Z', '2026-12-14T00:00:00Z', '2026-12-31T00:00:00Z'),
+                                      ('2027-03-05T00:00:00Z', '2026-12-14T00:00:00Z', '2027-03-05T00:00:00Z')):
+            with self.subTest(anchor=anchor, now=now):
+                self.assertEqual(server.next_renewal(anchor, server.epoch(now)), server.epoch(expected))
+        self.assertIsNone(server.codex_renewal(self.a))
 
     def test_unreadable_auth_does_not_match_another_account(self):
         (self.a / 'auth.json').write_text('{}')

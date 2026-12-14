@@ -2714,6 +2714,7 @@
   function showUsageTip(v, left, top) {
     const q = v.q, names = drinkersOf(v).map(a => nameOf(a.id));
     const expirations = q.reset_expirations || [];
+    const renews = q.renews_at && new Date(q.renews_at * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
     const credits = Array.from({ length: q.resets_left ?? expirations.length }, (_, i) => {
       const expires = expirations[i];
       const label = i >= expirations.length ? 'EXPIRATION UNAVAILABLE' : expires == null ? 'DOES NOT EXPIRE' :
@@ -2729,6 +2730,7 @@
       ${q.origins.length ? `<div class="tt-meta">${esc(q.origins.join(' + ').toUpperCase())}</div>` : ''}
       ${status}
       ${v.parts ? '' : `<div class="tt-age">${q.resets_at ? 'RESETS IN ' + esc(detailedResetIn(q)) : 'RESET TIME UNAVAILABLE'}${q.resets_left === 0 ? '' : ' · ' + (q.resets_left ?? '?') + ' RESET' + (q.resets_left === 1 ? '' : 'S') + ' LEFT'}</div>`}
+      ${renews ? `<div class="tt-age">PLAN RENEWS ${esc(renews)}</div>` : ''}
       ${credits}
       ${names.length ? `<div class="tt-title">DRINKERS: ${esc(names.slice(0, 6).join(', '))}${names.length > 6 ? ` +${names.length - 6}` : ''}</div>` : ''}
       ${q.error ? `<div class="tt-age">${esc(q.error)}</div>` : ''}`, left, top);
